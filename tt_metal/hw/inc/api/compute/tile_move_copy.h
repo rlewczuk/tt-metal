@@ -32,7 +32,8 @@ namespace ckernel {
  * Numerics: with a 16-bit DST the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src
  * zero-substitution flag disabled), so sign-sensitive SFPU ops such as signbit / copysign read the exact
  * value back out of DST. With fp32_dest_acc_en a float copy is an ELWADD with a zero SrcB: it flushes
- * denormals and turns -0.0 into +0.0, and is exact on every other value (the flag is enabled for it).
+ * denormals and turns -0.0 into +0.0, and is exact on every other value SrcA holds exactly (the flag is
+ * enabled for it): bf16-exact values are, but fp32 sources are rounded to TF32 unless unpacked to DST.
  * Matmul and eltwise-binary re-establish the format-driven default themselves, so this preservation never
  * leaks into them.
  *
