@@ -68,7 +68,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         TILE_NUM_FACES, formats.math);
     // As copy_tile_init: keep the Src zero flag disabled for the copy so the bf16 denormals in the
     // stimuli reach Dest; with it enabled MOVA2D flushes them before the packer can read them.
-    math::_configure_copy_zero_flag_state_(formats.math);
+    math::_configure_copy_zero_flag_state_<is_fp32_dest_acc_en>(formats.math);
     _llk_math_pack_sync_init_<DST_SYNC, is_fp32_dest_acc_en>();
 
     LLK_ASSERT(

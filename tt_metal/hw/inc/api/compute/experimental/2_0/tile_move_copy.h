@@ -64,11 +64,12 @@ ALWI void copy_init(
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE>()));
-    // Src zero-substitution flag, chosen by the derived register format (id-free equivalent of legacy
-    // copy_init's ckernel::math::_configure_copy_zero_flag_state_(get_operand_dst_format(cbid))): preserve
-    // bf16 -0.0 / 16b-int residuals, but flush fp8 (e4m3/e5m2) whose zero widens to a nonzero SrcA residual
-    // and must read back as 0. MATH-only config; records no format-reconfig diff. The fn masks to 0x1F.
-    MATH((ckernel::math::_configure_copy_zero_flag_state_(
+    // Src zero-substitution flag, chosen by the derived register format and DST mode (id-free equivalent of
+    // legacy copy_init's ckernel::math::_configure_copy_zero_flag_state_(get_operand_dst_format(cbid))):
+    // preserve bf16 -0.0 / 16b-int residuals, but flush fp8 (e4m3/e5m2) whose zero widens to a nonzero SrcA
+    // residual and must read back as 0, and float sources under fp32 DST, whose ELWADD copy would add the
+    // zeroed SrcB as 2^-127. MATH-only config; records no format-reconfig diff. The fn masks to 0x1F.
+    MATH((ckernel::math::_configure_copy_zero_flag_state_<is_fp32_dest_acc_en>(
         static_cast<std::uint32_t>(ckernel::infer_unpack_dst_format(Format, is_fp32_dest_acc_en)))));
 }
 

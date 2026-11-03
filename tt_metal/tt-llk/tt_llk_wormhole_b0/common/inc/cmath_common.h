@@ -45,6 +45,7 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
 //     ckernel::requires_disabled_src_zero_flag). The cached operand formats feed this.
 //   Data-movement (datacopy / copy_init / transpose_dest / reduce mov-phase) -> keep (1), so bf16 -0.0
 //     (which the SFPU sign ops read back out of DEST) and 16b/32b int datums pass through faithfully.
+//     Except copy_init of a float source with fp32 Dst, which flushes (see _configure_copy_zero_flag_state_).
 //
 // Canonical (non-experimental) LLKs only touch the flag from math-thread code, so the tracked value
 // stays coherent. A raw cfg write that bypasses the setter must call _invalidate_src_zero_flag_state_().
@@ -112,16 +113,24 @@ inline void _configure_preserve_zero_flag_state_()
     _configure_src_zero_flag_(true);
 }
 
-// Datacopy zero-flag, chosen by the source (SrcA) format. Default is preserve (keep) so bf16 -0.0 and
-// 16-bit integer datums survive the move. Exception: fp8 (e4m3 / e5m2) sources widen into a SrcA datum
-// whose zero carries a nonzero high residual, so preserve would read it back as ~2^-15; those must be
-// flushed (zero-substituted) to produce a clean 0. Src format carries extra high bits, so mask to 0x1F.
+// Datacopy zero-flag, chosen by the source (SrcA) format and the Dst mode. Default is preserve (keep) so
+// bf16 -0.0 and 16-bit integer datums survive the move. Flushed (zero-substituted) instead:
+//  - fp8 (e4m3 / e5m2) sources: they widen into a SrcA datum whose zero carries a nonzero high residual,
+//    so preserve would read it back as ~2^-15;
+//  - float sources with fp32 Dst: the copy is then ELWADD of SrcA and a ZEROSRC'd SrcB (see
+//    eltwise_unary_configure_mop), and under preserve that zeroed SrcB datum reads as 2^-127, which the
+//    ELWADD adds to every value. -0.0 + +0.0 is +0.0, so this copy never keeps -0.0 anyway.
+// Integer sources keep preserve. Src format carries extra high bits, so mask to 0x1F.
+template <bool is_fp32_dest_acc_en>
 inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format)
 {
     const std::uint32_t fmt = src_dst_format & 0x1F;
     // Wormhole fp8 is Lf8 (e5m2) only; Fp8_e4m3 is a Blackhole-only DataFormat.
     const bool flush_fp8 = (fmt == static_cast<std::uint32_t>(DataFormat::Lf8));
-    _configure_src_zero_flag_(!flush_fp8);
+    const bool is_int    = (fmt == static_cast<std::uint32_t>(DataFormat::Int8)) || (fmt == static_cast<std::uint32_t>(DataFormat::UInt8)) ||
+                        (fmt == static_cast<std::uint32_t>(DataFormat::UInt16)) || (fmt == static_cast<std::uint32_t>(DataFormat::Int32)) ||
+                        (fmt == static_cast<std::uint32_t>(DataFormat::UInt32));
+    _configure_src_zero_flag_(!(flush_fp8 || (is_fp32_dest_acc_en && !is_int)));
 }
 
 // After a raw cfg write that bypassed the setter, mark the tracked value unknown so the next

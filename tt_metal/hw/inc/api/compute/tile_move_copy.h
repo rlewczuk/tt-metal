@@ -29,8 +29,10 @@ namespace ckernel {
  * does not reconfigure the unpacker data types. Eltwise-unary / SFPU kernels use this same init:
  * compute_kernel_hw_startup(icb, ocb) once, then copy_init(icb).
  *
- * Numerics: the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src zero-substitution flag
- * disabled), so sign-sensitive SFPU ops such as signbit / copysign read the exact value back out of DST.
+ * Numerics: with a 16-bit DST the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src
+ * zero-substitution flag disabled), so sign-sensitive SFPU ops such as signbit / copysign read the exact
+ * value back out of DST. With fp32_dest_acc_en a float copy is an ELWADD with a zero SrcB: it flushes
+ * denormals and turns -0.0 into +0.0, and is exact on every other value (the flag is enabled for it).
  * Matmul and eltwise-binary re-establish the format-driven default themselves, so this preservation never
  * leaks into them.
  *
@@ -62,11 +64,12 @@ ALWI void copy_init(
     // arch-specific so WH/BH don't wrongly enable the integer-FPU datacopy MOP.
 #ifndef ARCH_QUASAR
     MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE>(cbid)));
-    // Src zero-substitution flag, chosen by source format: preserve (keep) bf16 -0.0 and 16b integer
-    // datums (drop-in for the eltwise-unary short init and the plain-copy path), but flush fp8
-    // (e4m3/e5m2) whose zero widens to a nonzero SrcA residual and must read back as 0. MATH-only
-    // config: records no format-reconfig diff, so single-SrcA reconfig tracking is unchanged. Not on Quasar.
-    MATH((ckernel::math::_configure_copy_zero_flag_state_(get_operand_dst_format(cbid))));
+    // Src zero-substitution flag, chosen by source format and DST mode: preserve (keep) bf16 -0.0 and 16b
+    // integer datums (drop-in for the eltwise-unary short init and the plain-copy path), but flush fp8
+    // (e4m3/e5m2) whose zero widens to a nonzero SrcA residual and must read back as 0, and float sources
+    // under fp32 DST, whose ELWADD copy would add the zeroed SrcB as 2^-127. MATH-only config: records no
+    // format-reconfig diff, so single-SrcA reconfig tracking is unchanged. Not on Quasar.
+    MATH((ckernel::math::_configure_copy_zero_flag_state_<is_fp32_dest_acc_en>(get_operand_dst_format(cbid))));
 #else
     MATH((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
