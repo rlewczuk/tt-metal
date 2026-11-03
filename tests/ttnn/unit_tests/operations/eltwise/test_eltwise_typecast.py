@@ -15,6 +15,10 @@ from tests.ttnn.python_api_testing.typecast_test_helpers import (
     uses_exact_integer_typecast_check,
 )
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
+from tests.ttnn.unit_tests.operations.test_utils import (
+    assert_bitwise_equal_except_neg_zero,
+    bf16_exact_patterns,
+)
 
 mem_configs = [
     ttnn.DRAM_MEMORY_CONFIG,
@@ -461,6 +465,20 @@ def test_typecast_bfp8_b_to_fp32(device):
     # print(cpu_version[0, 0:16])
     # print(npu_version[0, 0:16])
     assert passed
+
+
+def test_typecast_bf16_exact_roundtrip(device):
+    """bf16 -> fp32 -> bf16 must keep every bf16-exact value bit for bit, -0 aside, on both legs.
+
+    Regression: bf16 -> fp32 runs a copy with fp32_dest_acc_en, whose ELWADD added 2^-127 to every value
+    while copy_init kept the Src zero flag.
+    """
+    x, n = bf16_exact_patterns()
+    tt_bf16 = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_fp32 = ttnn.typecast(tt_bf16, ttnn.float32)
+    assert_bitwise_equal_except_neg_zero(x.flatten()[:n], ttnn.to_torch(tt_fp32).flatten()[:n])
+    tt_back = ttnn.typecast(tt_fp32, ttnn.bfloat16)
+    assert_bitwise_equal_except_neg_zero(x.flatten()[:n], ttnn.to_torch(tt_back).flatten()[:n])
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,8 @@ from tests.ttnn.unit_tests.operations.test_utils import (
     compute_kernel_options,
     compute_kernel_ids,
     get_lib_dtype,
+    bf16_exact_patterns,
+    assert_bitwise_equal_except_neg_zero,
 )
 
 
@@ -232,6 +234,25 @@ def test_clone_dtype_conversion(
         compute_kernel_options,
         device,
     )
+
+
+@pytest.mark.parametrize("input_dtype, output_dtype", [("bfloat16", "float32"), ("float32", "bfloat16")])
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True])
+def test_clone_bf16_exact_identity(input_dtype, output_dtype, fp32_dest_acc_en, device):
+    """A dtype-changing clone (copy_tile -> pack_tile) must be an identity on bf16-exact values, -0 aside.
+
+    Regression: with fp32_dest_acc_en, copy_init kept the Src zero flag while the fp32-Dst datacopy is an
+    ELWADD with a zeroed SrcB, which then read as 2^-127 and was added to every value.
+    """
+    x, n = bf16_exact_patterns()
+    torch_input = x if input_dtype == "bfloat16" else x.float()
+    ttnn_input = ttnn.from_torch(
+        torch_input, dtype=get_lib_dtype(ttnn, input_dtype), layout=ttnn.TILE_LAYOUT, device=device
+    )
+    config = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=fp32_dest_acc_en)
+    ttnn_output = ttnn.clone(ttnn_input, dtype=get_lib_dtype(ttnn, output_dtype), compute_kernel_config=config)
+    torch_output = ttnn.to_torch(ttnn_output)
+    assert_bitwise_equal_except_neg_zero(x.flatten()[:n], torch_output.flatten()[:n])
 
 
 @pytest.mark.parametrize(

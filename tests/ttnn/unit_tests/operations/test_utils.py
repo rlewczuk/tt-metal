@@ -195,3 +195,26 @@ def get_ttnn_torch_dtype(ttnn_dtype: ttnn.DataType) -> torch.dtype:
 
 def create_ttnn_tilized_tensor(torch_tensor, device, dtype, pad_value=float("nan")):
     return ttnn.from_torch(torch_tensor, device=device, dtype=dtype, layout=ttnn.TILE_LAYOUT, pad_value=pad_value)
+
+
+def bf16_exact_patterns():
+    """Every bf16 bit pattern with biased exponent 1-19, both signs, and +-0, padded with 1.0 to whole tiles.
+
+    Returns the values as a [-1, 32] bf16 tensor and the number of real patterns. The small normals show an
+    error as small as 2^-127; denormals are left out (the hardware flushes them).
+    """
+    patterns = [0x0000, 0x8000] + [s | (e << 7) | m for e in range(1, 20) for m in range(128) for s in (0, 0x8000)]
+    n = -(-len(patterns) // 1024) * 1024
+    bits = torch.tensor(patterns + [0x3F80] * (n - len(patterns)), dtype=torch.int32).to(torch.int16)
+    return bits.view(torch.bfloat16).reshape(-1, 32), len(patterns)
+
+
+def assert_bitwise_equal_except_neg_zero(expected, actual):
+    """Compare as fp32 bits; -0 is expected as +0 (the packer and the fp32-Dst ELWADD copy turn -0 into +0)."""
+    want = expected.float().flatten()
+    want = torch.where(want == 0, torch.zeros_like(want), want).view(torch.int32)
+    got = actual.float().flatten().view(torch.int32)
+    bad = (want != got).nonzero().flatten()
+    assert bad.numel() == 0, f"{bad.numel()} values changed, first: " + ", ".join(
+        f"{int(want[i]) & 0xFFFFFFFF:08x}->{int(got[i]) & 0xFFFFFFFF:08x}" for i in bad[:8]
+    )
