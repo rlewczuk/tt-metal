@@ -1479,3 +1479,196 @@ def test_quasar_sparse_matmul_interm0_format_tile_size(device, fp32_dest_acc_en,
             pcc_threshold=0.999,
             check_ulp=False,
         )
+
+
+# transpose_b: in1 stored [1, S, N, K] (face rows along K) and read as its transpose, as an MoE
+# expert-slot tensor whose tiles hold W [N, K]. Shapes of one gate-sized and one down-sized
+# projection: S = 8 slots of which 6 are active, out of order.
+_TB_SLOTS = 8
+_TB_ACTIVE = [6, 1, 4, 0, 7, 3]
+_TB_M = 32
+_TB_CASES = {
+    # case: (W [N, K] per slot, is_input_a_sparse, per_core_N)
+    "a_dense": ((2304, 5120), False, 1),
+    "a_sparse": ((5120, 2304), True, 2),
+}
+
+
+def _tb_program_config(device, m, n, per_core_n, in0_block_w):
+    cores = n // 32 // per_core_n
+    cy = next(d for d in range(min(10, cores), 0, -1) if cores % d == 0 and cores // d <= 11)
+    grid = device.compute_with_storage_grid_size()
+    if cores // cy > grid.x or cy > grid.y:
+        pytest.skip(f"needs a {cores // cy}x{cy} core grid, the device has {grid.x}x{grid.y}")
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(cores // cy, cy),
+        in0_block_w=in0_block_w,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=per_core_n,
+        per_core_M=max(1, m // 32),
+        per_core_N=per_core_n,
+        fuse_batch=False,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+
+
+def _tb_fp4_valued(shape, generator):
+    """FP4 E2M1 values times a power of two per 16 consecutive K: every face row has its own
+    exponent, so a transposed read that mixed up face rows shows, and with FP8-grid activations
+    LoFi forms every product exactly (srcA keeps 5 significant bits), for bfp8_b and bfp4_b alike."""
+    grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    values = grid[torch.randint(0, 8, shape, generator=generator)]
+    values *= torch.randint(0, 2, shape, generator=generator) * 2.0 - 1.0
+    exponents = torch.randint(-12, -4, (*shape[:-1], shape[-1] // 16), generator=generator).float()
+    return (values * torch.exp2(exponents).repeat_interleave(16, dim=-1)).to(torch.bfloat16)
+
+
+@pytest.fixture(scope="module")
+def tb_weights():
+    """Host tensors of W [1, S, N, K], built once per module: tilizing these sizes is slow."""
+    cache = {}
+
+    def get(n, k, dtype, transpose):
+        key = (n, k, dtype, transpose)
+        if key not in cache:
+            generator = torch.Generator().manual_seed(n)
+            if dtype == ttnn.bfloat16:
+                w = (torch.randn((1, _TB_SLOTS, n, k), generator=generator) * 0.02).to(torch.bfloat16)
+            else:
+                w = _tb_fp4_valued((1, _TB_SLOTS, n, k), generator)
+            if not transpose:
+                w = w.transpose(-1, -2).contiguous()
+            cache[key] = ttnn.from_torch(w, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+        return cache[key]
+
+    return get
+
+
+def _tb_scan_call(device, x, w, case, transpose_b):
+    (n, k), a_sparse, per_core_n = _TB_CASES[case]
+    mask = torch.zeros((1, 1, 1, _TB_SLOTS))
+    mask[0, 0, 0, _TB_ACTIVE] = 1.0
+    out = ttnn.sparse_matmul(
+        ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device),
+        ttnn.to_device(w, device),
+        sparsity=ttnn.from_torch(
+            mask.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+        ),
+        is_input_a_sparse=a_sparse,
+        is_input_b_sparse=True,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        # fp32 out: a bf16 output's own rounding (~1.6e-3 relative L2) would hide the 1e-3 bound below.
+        dtype=ttnn.float32,
+        program_config=_tb_program_config(device, _TB_M, n, per_core_n, in0_block_w=8),
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=True
+        ),
+        transpose_b=transpose_b,
+    )
+    return ttnn.to_torch(out).reshape(_TB_SLOTS, _TB_M, n)
+
+
+@pytest.mark.parametrize("case", list(_TB_CASES))
+def test_sparse_matmul_transpose_b_bitwise(device, tb_weights, case):
+    """bf16 in1: reading W [N, K] transposed gives the bits of reading the host-transposed [K, N]."""
+    (n, k), a_sparse, _ = _TB_CASES[case]
+    torch.manual_seed(0)
+    x = torch.randn((1, _TB_SLOTS if a_sparse else 1, _TB_M, k)).to(torch.bfloat16)
+    got = _tb_scan_call(device, x, tb_weights(n, k, ttnn.bfloat16, True), case, transpose_b=True)
+    want = _tb_scan_call(device, x, tb_weights(n, k, ttnn.bfloat16, False), case, transpose_b=False)
+    assert got[_TB_ACTIVE].abs().sum() > 0
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("case", list(_TB_CASES))
+@pytest.mark.parametrize("in1_dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b])
+def test_sparse_matmul_transpose_b_block_float(device, tb_weights, case, in1_dtype):
+    """bfp in1 packed as W [N, K]: each active slot matches torch on the weights as stored, and the
+    inactive slots' places stay zero."""
+    (n, k), a_sparse, _ = _TB_CASES[case]
+    torch.manual_seed(0)
+    x = torch.randn((1, _TB_SLOTS if a_sparse else 1, _TB_M, k)).to(torch.float8_e4m3fn).to(torch.bfloat16)
+    w = tb_weights(n, k, in1_dtype, True)
+    got = _tb_scan_call(device, x, w, case, transpose_b=True).float()
+    w_stored = ttnn.to_torch(w).float()
+    for slot in range(_TB_SLOTS):
+        if slot not in _TB_ACTIVE:
+            assert not got[slot].any(), f"inactive slot {slot} was written"
+            continue
+        want = x[0, slot if a_sparse else 0].float() @ w_stored[0, slot].T
+        rel_l2 = ((got[slot] - want).norm() / want.norm()).item()
+        assert rel_l2 <= 1e-3, f"slot {slot}: relative L2 error {rel_l2}"
+
+
+@pytest.mark.parametrize("n,per_core_n", [(256, 2), (96, 2)], ids=["square", "ragged_n"])
+def test_sparse_matmul_transpose_b_small(device, n, per_core_n):
+    """Both flags on the same tensors, each against torch. With square W the shapes cannot tell the two
+    programs apart, so this also shows that transpose_b is part of the program hash; ragged_n has a
+    last core with fewer N tiles than per_core_N."""
+    torch.manual_seed(0)
+    slots, m, k = 4, 32, 256
+    x = torch.randn((1, 1, m, k)).to(torch.bfloat16)
+    w = torch.randn((1, slots, n, k)).to(torch.bfloat16)
+    mask = torch.tensor([1.0, 0.0, 1.0, 1.0]).reshape(1, 1, 1, slots)
+    x_t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w_t = ttnn.from_torch(w, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    mask_t = ttnn.from_torch(mask.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    for transpose_b in [False, True] if n == k else [True]:
+        pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(math.ceil(n / 32 / per_core_n), 1),
+            in0_block_w=2,
+            out_subblock_h=1,
+            out_subblock_w=1,
+            out_block_h=1,
+            out_block_w=per_core_n,
+            per_core_M=1,
+            per_core_N=per_core_n,
+            fuse_batch=False,
+            fused_activation=None,
+            mcast_in0=True,
+        )
+        out = ttnn.sparse_matmul(
+            x_t,
+            w_t,
+            sparsity=mask_t,
+            is_input_a_sparse=False,
+            is_input_b_sparse=True,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            program_config=pc,
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
+            ),
+            transpose_b=transpose_b,
+        )
+        assert tuple(out.shape) == (1, 1, 1, slots, m, n)
+        got = ttnn.to_torch(out).reshape(slots, m, n).float()
+        for slot in range(slots):
+            b = w[0, slot].float()
+            want = (x[0, 0].float() @ (b.T if transpose_b else b)) * mask[0, 0, 0, slot]
+            torch.testing.assert_close(got[slot], want, atol=0.25, rtol=0.02)
+
+
+def test_sparse_matmul_transpose_b_rejects_k_mismatch(device, expect_error):
+    """Under transpose_b, K is B's last dim: W [.., 256, 128] fits A's K = 256 only untransposed."""
+    in0, _, sparsity, nnz, pc, _ = _make_sparse_inputs(device, k=256, n=512)
+    in1 = ttnn.from_torch(
+        torch.randn((1, 8, 256, 128), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+    )
+    with expect_error(RuntimeError, "Dimension K"):
+        ttnn.sparse_matmul(
+            in0,
+            in1,
+            sparsity=sparsity,
+            nnz=nnz,
+            is_input_a_sparse=False,
+            is_input_b_sparse=True,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            program_config=pc,
+            transpose_b=True,
+        )
