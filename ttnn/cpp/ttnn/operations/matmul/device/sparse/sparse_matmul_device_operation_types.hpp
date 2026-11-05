@@ -41,6 +41,8 @@ struct SparseMatmulParams {
     // selector. Empty means none. As with MatmulParams::prefetcher_pipes, the pipes must outlive any
     // cached program built against them.
     ttnn::PrefetcherPipeList prefetcher_pipes;
+    // in1 is stored [..., N, K] and read as its transpose, as MatmulParams::transpose_b.
+    bool transpose_b = false;
 };
 
 struct SparseMatmulInputs {
