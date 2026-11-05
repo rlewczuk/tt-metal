@@ -192,11 +192,14 @@ def _sparse_matmul_golden_result(
     nnz=None,
     indices=None,
     optional_output_tensor=None,
+    transpose_b=False,
     **__,
 ):
     import torch
 
     a, b = input_tensor_a, input_tensor_b
+    if transpose_b:
+        b = b.transpose(-1, -2)
     if not is_input_a_sparse and not is_input_b_sparse:
         raise ValueError("sparse_matmul requires at least one sparse input")
     if indices is not None:

@@ -523,3 +523,157 @@ def test_indexed_bias_contract(device, expect_error, invalid):
     }
     with expect_error(RuntimeError, messages[invalid]):
         _run_indexed(a, b, sparsity, indices, config, bias=bias)
+
+
+# transpose_b: in1 stored [1, S, N, K] (face rows along K) and read as its transpose, as an MoE
+# expert-slot tensor whose tiles hold W [N, K]. A gate-sized projection over S = 8 slots, 6 of them
+# listed out of order; A dense (one row block for every slot) or grouped (one row block per listed slot).
+_TB_SLOTS = 8
+_TB_ACTIVE = [6, 1, 4, 0, 7, 3]
+_TB_N, _TB_K = 2304, 5120
+_TB_CASES = {"a_dense": (False, 32), "a_grouped": (True, 64)}  # case: (is_input_a_sparse, M)
+
+
+def _tb_fp4_valued(shape, generator):
+    """FP4 E2M1 values times a power of two per 16 consecutive K: every face row has its own
+    exponent, so a transposed read that mixed up face rows shows, and with FP8-grid activations
+    LoFi forms every product exactly (srcA keeps 5 significant bits), for bfp8_b and bfp4_b alike."""
+    grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    values = grid[torch.randint(0, 8, shape, generator=generator)]
+    values *= torch.randint(0, 2, shape, generator=generator) * 2.0 - 1.0
+    exponents = torch.randint(-12, -4, (*shape[:-1], shape[-1] // 16), generator=generator).float()
+    return (values * torch.exp2(exponents).repeat_interleave(16, dim=-1)).to(torch.bfloat16)
+
+
+@pytest.fixture(scope="module")
+def tb_weights():
+    """Host tensors of W [1, S, N, K], built once per module: tilizing these sizes is slow."""
+    cache = {}
+
+    def get(dtype, transpose):
+        if (dtype, transpose) not in cache:
+            generator = torch.Generator().manual_seed(0)
+            shape = (1, _TB_SLOTS, _TB_N, _TB_K)
+            if dtype == ttnn.bfloat16:
+                w = (torch.randn(shape, generator=generator) * 0.02).to(torch.bfloat16)
+            else:
+                w = _tb_fp4_valued(shape, generator)
+            if not transpose:
+                w = w.transpose(-1, -2).contiguous()
+            cache[(dtype, transpose)] = ttnn.from_torch(w, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+        return cache[(dtype, transpose)]
+
+    return get
+
+
+def _tb_indexed_call(device, x, w, case, transpose_b):
+    a_sparse, m = _TB_CASES[case]
+    cores = _TB_N // 32
+    cy = next(d for d in range(min(10, cores), 0, -1) if cores % d == 0 and cores // d <= 11)
+    grid = device.compute_with_storage_grid_size()
+    if cores // cy > grid.x or cy > grid.y:
+        pytest.skip(f"needs a {cores // cy}x{cy} core grid, the device has {grid.x}x{grid.y}")
+    pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(cores // cy, cy),
+        in0_block_w=8,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=1,
+        per_core_M=m // 32,
+        per_core_N=1,
+        fuse_batch=False,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+    out = ttnn.sparse_matmul(
+        ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device),
+        ttnn.to_device(w, device),
+        sparsity=_make_sparsity(_TB_ACTIVE, _TB_SLOTS, device),
+        indices=_make_indices(_TB_ACTIVE, device),
+        is_input_a_sparse=a_sparse,
+        is_input_b_sparse=True,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        # fp32 out: a bf16 output's own rounding (~1.6e-3 relative L2) would hide the 1e-3 bound below.
+        dtype=ttnn.float32,
+        program_config=pc,
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, packer_l1_acc=True
+        ),
+        transpose_b=transpose_b,
+    )
+    return ttnn.to_torch(out).reshape(len(_TB_ACTIVE), m, _TB_N)
+
+
+def _tb_x(case, fp8_grid):
+    a_sparse, m = _TB_CASES[case]
+    torch.manual_seed(0)
+    x = torch.randn((1, len(_TB_ACTIVE) if a_sparse else 1, m, _TB_K))
+    return (x.to(torch.float8_e4m3fn) if fp8_grid else x).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("case", list(_TB_CASES))
+def test_indexed_transpose_b_bitwise(device, tb_weights, case):
+    """bf16 in1: reading W [N, K] transposed gives the bits of reading the host-transposed [K, N]."""
+    x = _tb_x(case, fp8_grid=False)
+    got = _tb_indexed_call(device, x, tb_weights(ttnn.bfloat16, True), case, transpose_b=True)
+    want = _tb_indexed_call(device, x, tb_weights(ttnn.bfloat16, False), case, transpose_b=False)
+    assert got.abs().sum() > 0
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("case", list(_TB_CASES))
+@pytest.mark.parametrize("in1_dtype", [ttnn.bfloat4_b, ttnn.bfloat8_b])
+def test_indexed_transpose_b_block_float(device, tb_weights, case, in1_dtype):
+    """bfp in1 packed as W [N, K]: compact slot i matches torch on the stored weights of slot indices[i]."""
+    a_sparse, _ = _TB_CASES[case]
+    x = _tb_x(case, fp8_grid=True)
+    w = tb_weights(in1_dtype, True)
+    got = _tb_indexed_call(device, x, w, case, transpose_b=True).float()
+    w_stored = ttnn.to_torch(w).float()
+    for i, slot in enumerate(_TB_ACTIVE):
+        want = x[0, i if a_sparse else 0].float() @ w_stored[0, slot].T
+        rel_l2 = ((got[i] - want).norm() / want.norm()).item()
+        assert rel_l2 <= 1e-3, f"slot {slot}: relative L2 error {rel_l2}"
+
+
+@pytest.mark.parametrize("compact_a", [False, True], ids=["broadcast_a", "compact_a"])
+def test_indexed_transpose_b_bias(device, compact_a):
+    """The fused bias stays along N when in1 is read transposed."""
+    torch.manual_seed(81)
+    experts, ids, m, k, n = 8, [7, 1, 5], 64, 128, 96
+    a = torch.randn(1, len(ids) if compact_a else 1, m, k, dtype=torch.bfloat16)
+    b = torch.randn(1, experts, n, k, dtype=torch.bfloat16)
+    bias = (torch.randn(experts, 1, n) * 4 + 8).to(torch.bfloat16)
+    b_tt = ttnn.from_torch(b, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    b_stored = ttnn.to_torch(b_tt).float()
+    result = ttnn.sparse_matmul(
+        ttnn.from_torch(a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device),
+        b_tt,
+        sparsity=_make_sparsity(ids, experts, device),
+        indices=_make_indices(ids, device),
+        bias=ttnn.from_torch(bias, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device),
+        is_input_a_sparse=compact_a,
+        is_input_b_sparse=True,
+        program_config=ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(2, 1),
+            in0_block_w=1,
+            out_subblock_h=1,
+            out_subblock_w=1,
+            out_block_h=1,
+            out_block_w=2,
+            per_core_M=m // 32,
+            per_core_N=2,
+            fuse_batch=False,
+            fused_activation=None,
+            mcast_in0=True,
+        ),
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True
+        ),
+        transpose_b=True,
+    )
+    actual = ttnn.to_torch(result).reshape(len(ids), m, n).float()
+    for slot, expert in enumerate(ids):
+        expected = a[0, slot if compact_a else 0].float() @ b_stored[0, expert].T + bias[expert].float()
+        torch.testing.assert_close(actual[slot], expected, atol=0.3, rtol=0.03)

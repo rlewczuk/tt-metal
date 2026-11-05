@@ -63,7 +63,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
         /*user_fused_activation=*/std::nullopt,
         /*user_run_batched=*/false,
         /*transpose_a=*/false,
-        /*transpose_b=*/false,
+        operation_attributes.transpose_b,
         operation_attributes.output_tile,
         operation_attributes.global_cb,
         operation_attributes.sub_device_id};
@@ -72,7 +72,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
         tensor_args.input_tensors.at(0),
         tensor_args.input_tensors.at(1),
         /*transpose_a=*/false,
-        /*transpose_b=*/false,
+        operation_attributes.transpose_b,
         /*bias_single_tile_size=*/0,
         matmul_attributes);
     operations::matmul::normalize_program_config(
@@ -119,9 +119,9 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     const bool get_batch_from_reader = use_indices ? false : !nnz.has_value();
 
     const auto& ashape = get_matmul_tensor_padded_shape(a, /*transpose=*/false);
-    const auto& bshape = get_matmul_tensor_padded_shape(b, /*transpose=*/false);
+    const auto& bshape = get_matmul_tensor_padded_shape(b, operation_attributes.transpose_b);
     const auto in0_tile = get_matmul_tile(a, /*transpose=*/false);
-    const auto in1_tile = get_matmul_tile(b, /*transpose=*/false);
+    const auto in1_tile = get_matmul_tile(b, operation_attributes.transpose_b);
     // cannot use the output tensor tile directly as that might be changed by user override
     const auto output_tile = tt::tt_metal::Tile({in0_tile.get_height(), in1_tile.get_width()});
 
@@ -334,19 +334,20 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // selecting compact writer indexing.
     // (Orthogonal to indexed/gather mode, which is already compact by construction and rejects nnz:
     // the writer's skip path -- the only thing this flag guards -- is never reached there.)
+    const auto b_shape_logical = get_matmul_tensor_logical_shape(b, operation_attributes.transpose_b);
     const bool compact_output =
         nnz.has_value() &&
-        output_tensor.logical_shape() == ttnn::Shape{1U, nnz.value(), a.logical_shape()[-2], b.logical_shape()[-1]};
+        output_tensor.logical_shape() == ttnn::Shape{1U, nnz.value(), a.logical_shape()[-2], b_shape_logical[-1]};
 
     uint32_t in0_num_subblocks = (out_block_h / out_subblock_h);
     uint32_t in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
     const auto& a_shape_logical = get_matmul_tensor_logical_shape(a, /*transpose=*/false);
     const auto in0_last_ktile_w = a_shape_logical[-1] % in0_tile.get_width();
 
-    // We don't support transpose for this program configuration. However, we retain the logic here
+    // transpose_a is not supported for this program configuration. However, we retain the logic here
     // to keep the code consistent with the other program configurations.
     const auto transpose_a = false;
-    const auto transpose_b = false;
+    const auto transpose_b = operation_attributes.transpose_b;
     const auto in0_tensor_stride_w = transpose_a ? Mt : 1;
     const auto in0_tensor_stride_h = transpose_a ? 1 : Kt;
     const auto in0_tensor_next_block_stride = in0_block_w * in0_tensor_stride_w;
@@ -356,6 +357,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     const auto in1_tensor_stride_h = transpose_b ? 1 : Nt;
     const auto in1_tensor_next_block_stride = in0_block_w * in1_tensor_stride_h;
     const auto in1_tensor_next_w_dim_block_stride = in1_block_w * in1_tensor_stride_w;
+    const auto in1_tensor_start_tile_id_stride = per_core_N * in1_tensor_stride_w;
 
     // The sparsity page sizes the readers stride DRAM at. These are host-side size queries on the
     // operand buffers, not address deliveries -- the addresses themselves travel as tensor bindings.
@@ -512,6 +514,10 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     if (fp32_dest_acc_en) {
         mm_kernel_defines["FP32_DEST_ACC_EN"] = "1";
     }
+    // Only the full-tile transpose (within and of faces) is supported, as in the dense factories.
+    if (in1_tile.get_transpose_of_faces() && in1_tile.get_transpose_within_face()) {
+        mm_kernel_defines["IN1_TRANSPOSE_TILE"] = "1";
+    }
 
     ttnn::operations::compute_throttle_utils::add_stagger_defines_if_needed(
         device->arch(), num_cores, mm_kernel_defines);
@@ -619,7 +625,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
                 {"in0_block_h", in0_block_h},
                 {"in0_block_num_tiles", in0_block_num_tiles},
                 {"in0_last_ktile_w", static_cast<uint32_t>(in0_last_ktile_w)},
-                // transpose is not supported for sparse, so the h-direction last tile never pads
+                // transpose_a is not supported for sparse, so the h-direction last tile never pads
                 {"in0_last_ktile_h", 0u},
                 // shard args (read only on the sharded path, which this factory never takes)
                 {"shard_width_in_tiles", 0u},
@@ -1008,7 +1014,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
                 core,
                 {// READER
                  // in1 tensor args
-                 {"in1_tensor_start_tile_id", per_core_N * output_idx_x},
+                 {"in1_tensor_start_tile_id", in1_tensor_start_tile_id_stride * output_idx_x},
                  // WRITER
                  // out tensor args
                  {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * Nt)},

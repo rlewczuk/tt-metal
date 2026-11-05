@@ -36,9 +36,11 @@ ttnn::Shape compute_sparse_matmul_output_shape(
     const ttnn::Tensor& input_tensor_b,
     bool is_input_a_sparse,
     bool is_input_b_sparse,
+    bool transpose_b,
     std::optional<uint32_t> num_active = std::nullopt) {
     const auto& input_shape_a = input_tensor_a.logical_shape();
-    const auto& input_shape_b = input_tensor_b.logical_shape();
+    const auto input_shape_b =
+        ttnn::operations::matmul::utilities::get_matmul_tensor_logical_shape(input_tensor_b, transpose_b);
 
     const auto a_rank = input_shape_a.rank();
     const auto b_rank = input_shape_b.rank();
@@ -78,8 +80,9 @@ ttnn::Shape compute_sparse_matmul_output_shape(
 }
 
 ttnn::Shape compute_sparse_matmul_compact_output_shape(
-    const ttnn::Tensor& input_tensor_a, const ttnn::Tensor& input_tensor_b, uint32_t nnz) {
-    return ttnn::Shape{1U, nnz, input_tensor_a.logical_shape()[-2], input_tensor_b.logical_shape()[-1]};
+    const ttnn::Tensor& input_tensor_a, const ttnn::Tensor& input_tensor_b, uint32_t nnz, bool transpose_b) {
+    const auto& input_shape_b = input_tensor_b.logical_shape();
+    return ttnn::Shape{1U, nnz, input_tensor_a.logical_shape()[-2], input_shape_b[transpose_b ? -2 : -1]};
 }
 }  // namespace
 
@@ -99,6 +102,10 @@ void validate_sparse_matmul_prefetcher_pipes(
     TT_FATAL(
         !attributes.global_cb.has_value(),
         "sparse_matmul: global_cb and prefetcher_pipes are alternative in1 transports; supply at most one");
+    TT_FATAL(
+        !attributes.transpose_b,
+        "sparse_matmul over prefetcher_pipes does not support transpose_b: the pipes deliver the weight's K-blocks "
+        "in its DRAM layout");
     TT_FATAL(
         !attributes.use_indices && !attributes.use_bias,
         "sparse_matmul over prefetcher_pipes supports the sparsity mask mode only: indices and bias read in1 from "
@@ -244,9 +251,9 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
         "sparse_matmul requires at least one of is_input_a_sparse or is_input_b_sparse to be true");
 
     const auto& a_shape_padded = get_matmul_tensor_padded_shape(input_tensor_a, /*transpose=*/false);
-    const auto& b_shape_padded = get_matmul_tensor_padded_shape(input_tensor_b, /*transpose=*/false);
+    const auto& b_shape_padded = get_matmul_tensor_padded_shape(input_tensor_b, operation_attributes.transpose_b);
     auto in0_tile = get_matmul_tile(input_tensor_a, /*transpose=*/false);
-    auto in1_tile = get_matmul_tile(input_tensor_b, /*transpose=*/false);
+    auto in1_tile = get_matmul_tile(input_tensor_b, operation_attributes.transpose_b);
 
     TT_FATAL(
         a_shape_padded[-1] == b_shape_padded[-2],
@@ -466,7 +473,8 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
             input_tensor_a,
             input_tensor_b,
             operation_attributes.is_input_a_sparse,
-            operation_attributes.is_input_b_sparse);
+            operation_attributes.is_input_b_sparse,
+            operation_attributes.transpose_b);
 
         if (indexed_num_active.has_value()) {
             // Indexed/gather mode writes num_active compact slots addressed by the loop counter, so the
@@ -478,6 +486,7 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
                 input_tensor_b,
                 operation_attributes.is_input_a_sparse,
                 operation_attributes.is_input_b_sparse,
+                operation_attributes.transpose_b,
                 indexed_num_active);
             TT_FATAL(
                 optional_output_shape == indexed_output_shape,
@@ -488,7 +497,7 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
                 indexed_num_active.value());
         } else if (operation_attributes.nnz.has_value()) {
             const auto compact_output_shape = compute_sparse_matmul_compact_output_shape(
-                input_tensor_a, input_tensor_b, operation_attributes.nnz.value());
+                input_tensor_a, input_tensor_b, operation_attributes.nnz.value(), operation_attributes.transpose_b);
             TT_FATAL(
                 optional_output_shape == expanded_output_shape || optional_output_shape == compact_output_shape,
                 "Optional output tensor shape {} must match expanded output shape {} or compact output shape {} "
@@ -592,13 +601,14 @@ SparseMatmulDeviceOperation::spec_return_value_t SparseMatmulDeviceOperation::co
         input_tensor_b,
         operation_attributes.is_input_a_sparse,
         operation_attributes.is_input_b_sparse,
+        operation_attributes.transpose_b,
         num_active);
 
     const auto output_dtype = operation_attributes.output_dtype.has_value() ? operation_attributes.output_dtype.value()
                                                                             : input_tensor_a.dtype();
 
     auto in0_tile = get_matmul_tile(input_tensor_a, /*transpose=*/false);
-    auto in1_tile = get_matmul_tile(input_tensor_b, /*transpose=*/false);
+    auto in1_tile = get_matmul_tile(input_tensor_b, operation_attributes.transpose_b);
 
     tt::tt_metal::Tile output_tile = operations::matmul::utilities::get_output_tile(
         operation_attributes.output_mem_config,
@@ -622,11 +632,14 @@ SparseMatmulDeviceOperation::tensor_return_value_t SparseMatmulDeviceOperation::
     const auto& input_tensors = tensor_args.input_tensors;
     // A compact output is fully written by the in1 writer (one block per non-zero sparsity entry),
     // so it skips the zero-fill below; expanded outputs rely on it to zero the skipped blocks.
-    const bool compact_output = !optional_output_tensors.empty() && optional_output_tensors[0].has_value() &&
-                                operation_attributes.nnz.has_value() &&
-                                optional_output_tensors[0]->logical_shape() ==
-                                    compute_sparse_matmul_compact_output_shape(
-                                        input_tensors.at(0), input_tensors.at(1), operation_attributes.nnz.value());
+    const bool compact_output =
+        !optional_output_tensors.empty() && optional_output_tensors[0].has_value() &&
+        operation_attributes.nnz.has_value() &&
+        optional_output_tensors[0]->logical_shape() == compute_sparse_matmul_compact_output_shape(
+                                                           input_tensors.at(0),
+                                                           input_tensors.at(1),
+                                                           operation_attributes.nnz.value(),
+                                                           operation_attributes.transpose_b);
 
     if (!optional_output_tensors.empty() and optional_output_tensors[0].has_value()) {
         output_tensors.reserve(optional_output_tensors.size());
@@ -689,7 +702,8 @@ std::tuple<SparseMatmulParams, SparseMatmulInputs> sparse_matmul_build_operation
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
     const std::optional<Tensor>& indices,
     const std::optional<Tensor>& bias,
-    const ttnn::PrefetcherPipeList& prefetcher_pipes) {
+    const ttnn::PrefetcherPipeList& prefetcher_pipes,
+    bool transpose_b) {
     auto sparse_matmul_attributes = SparseMatmulParams{
         nnz,
         is_input_a_sparse,
@@ -704,7 +718,8 @@ std::tuple<SparseMatmulParams, SparseMatmulInputs> sparse_matmul_build_operation
         output_tile,
         global_cb,
         sub_device_id,
-        prefetcher_pipes};
+        prefetcher_pipes,
+        transpose_b};
 
     auto parameters = create_sparse_matmul_attributes(
         input_tensor_a, input_tensor_b, sparsity, sparse_matmul_attributes, {optional_output_tensor});
@@ -745,7 +760,8 @@ SparseMatmulDeviceOperation::tensor_return_value_t sparse_matmul(
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
     const std::optional<Tensor>& indices,
     const std::optional<Tensor>& bias,
-    const ttnn::PrefetcherPipeList& prefetcher_pipes) {
+    const ttnn::PrefetcherPipeList& prefetcher_pipes,
+    bool transpose_b) {
     auto [params, inputs] = sparse_matmul_build_operation_args(
         input_tensor_a,
         input_tensor_b,
@@ -764,7 +780,8 @@ SparseMatmulDeviceOperation::tensor_return_value_t sparse_matmul(
         sub_device_id,
         indices,
         bias,
-        prefetcher_pipes);
+        prefetcher_pipes,
+        transpose_b);
     if (!params.prefetcher_pipes.empty()) {
         // The request goes out ahead of the program, so it is validated here as well as in launch: a
         // request whose matmul is then rejected leaves the prefetcher blocked on a pipe ring nothing
@@ -792,7 +809,7 @@ SparseMatmulParams create_sparse_matmul_attributes(
         /*user_fused_activation=*/std::nullopt,
         /*user_run_batched=*/false,
         /*transpose_a=*/false,
-        /*transpose_b=*/false,
+        parameters.transpose_b,
         parameters.output_tile,
         parameters.global_cb,
         parameters.sub_device_id};
@@ -819,6 +836,7 @@ SparseMatmulParams create_sparse_matmul_attributes(
         matmul_struct.sub_device_id,
         // Not routed through MatmulParams above: create_matmul_attributes would validate the pipes
         // against the dense matmul's program config rules, and the sparse op validates its own.
-        parameters.prefetcher_pipes};
+        parameters.prefetcher_pipes,
+        parameters.transpose_b};
 }
 }  // namespace ttnn::prim
