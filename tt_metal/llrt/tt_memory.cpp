@@ -9,12 +9,33 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <span>
 #include <string>
+#include <system_error>
 
+#include "jit_build/jit_build_utils.hpp"
 #include "tt_elffile.hpp"
 
 namespace ll_api {
+
+namespace {
+
+// The .xip.elf is a function of its .elf alone, and the .elf changes only when a relink renames a
+// new one in, newer than any .xip.elf written before. So one at least as new as its .elf is
+// already right: rewriting it on every load would write the whole image again each time a process
+// loads a cached kernel. Any stat error means "write".
+bool xip_elf_is_current(const std::string& elf_path, const std::string& xip_path) {
+    std::error_code ec;
+    const auto xip_time = std::filesystem::last_write_time(xip_path, ec);
+    if (ec) {
+        return false;
+    }
+    const auto elf_time = std::filesystem::last_write_time(elf_path, ec);
+    return !ec && xip_time >= elf_time;
+}
+
+}  // namespace
 
 memory::memory() {
     constexpr std::uint32_t initial_data_space_ = 0x400;
@@ -37,12 +58,23 @@ memory memory::from_elf(ElfFile& elf, const std::string& path, Loading loading) 
         // Dump the post-XIP-transform ELF next to the original; tt-triage reads it to verify binary integrity
         // and for disassembly.
         std::string out_elf_path = std::string(path) + ".xip.elf";
-        try {
-            elf.WriteImage(out_elf_path);
-        } catch (const std::exception& e) {
-            log_warning(tt::LogLLRuntime, "Failed to write XIP ELF for disassembly ({}): {}", out_elf_path, e.what());
-        } catch (...) {
-            log_warning(tt::LogLLRuntime, "Failed to write XIP ELF for disassembly: {}", out_elf_path);
+        if (!xip_elf_is_current(path, out_elf_path)) {
+            // Written to a temp file and renamed in, so a concurrent loader or tt-triage never sees a
+            // torn file. Not FileRenamer: its destructor would rename a temp a failed WriteImage left.
+            const std::string temp_path = tt::jit_build::utils::FileRenamer::generate_temp_path(out_elf_path);
+            try {
+                elf.WriteImage(temp_path);
+                std::filesystem::rename(temp_path, out_elf_path);
+            } catch (const std::exception& e) {
+                std::error_code ec;
+                std::filesystem::remove(temp_path, ec);
+                log_warning(
+                    tt::LogLLRuntime, "Failed to write XIP ELF for disassembly ({}): {}", out_elf_path, e.what());
+            } catch (...) {
+                std::error_code ec;
+                std::filesystem::remove(temp_path, ec);
+                log_warning(tt::LogLLRuntime, "Failed to write XIP ELF for disassembly: {}", out_elf_path);
+            }
         }
     }
 

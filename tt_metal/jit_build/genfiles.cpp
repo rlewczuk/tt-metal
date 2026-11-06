@@ -96,8 +96,24 @@ string build_trisc_prolog(const char* trisc_define, bool is_metal2_kernel, bool 
     return prolog.str();
 }
 
-// Writes content to a file, throwing on failure
+// True when PATH exists and holds exactly CONTENT.
+bool file_has_content(const string& path, const string& content) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f || static_cast<std::size_t>(f.tellg()) != content.size()) {
+        return false;
+    }
+    f.seekg(0);
+    string existing(content.size(), '\0');
+    return f.read(existing.data(), static_cast<std::streamsize>(existing.size())) && existing == content;
+}
+
+// Writes content to a file, throwing on failure. A file that already holds CONTENT is left alone, so a
+// process regenerating a cached kernel's files writes nothing; the build stays correct because the
+// .dephash files hold content hashes, not mtimes.
 void write_file(const string& path, const string& content) {
+    if (file_has_content(path, content)) {
+        return;
+    }
     jit_build::utils::FileRenamer tmp(path);
     std::ofstream f(tmp.path());
     if (!f) {
@@ -844,20 +860,13 @@ void jit_build_genfiles_triscs_src(
     // Here we generate an auxiliary header with defines added via add_define() call
     // this header is then included from the kernel
     // We also append the include path to generated dir to hlkc cmldline.
-    const string generated_defines_fname = out_dir + "defines_generated.h";
-    jit_build::utils::FileRenamer tmp(generated_defines_fname);
-    std::ofstream gen_defines_file(tmp.path());
-    if (!gen_defines_file) {
-        throw std::runtime_error("Cannot create file: " + generated_defines_fname);
-    }
+    std::ostringstream gen_defines;
     // trisck.cc includes this ahead of the firmware headers, and chlkc_*.cpp include it again.
-    gen_defines_file << "#pragma once\n";
-    settings.process_defines([&gen_defines_file](const string& define, const string& value) {
-        gen_defines_file << "#define " << define << " " << value << endl;
+    gen_defines << "#pragma once\n";
+    settings.process_defines([&gen_defines](const string& define, const string& value) {
+        gen_defines << "#define " << define << " " << value << "\n";
     });
-    if (!gen_defines_file) {
-        throw std::runtime_error("Failed to write file: " + generated_defines_fname);
-    }
+    write_file(out_dir + "defines_generated.h", gen_defines.str());
 }
 
 namespace {
@@ -1165,13 +1174,7 @@ void generate_all_descriptors(const JitBuildEnv& env, const JitBuildOptions& opt
     const uint32_t max_dfbs = env.get_max_dfbs();
     const tt_hlk_desc& desc = options.hlk_desc;
 
-    const string descriptors_path = options.path + "chlkc_descriptors.h";
-    jit_build::utils::FileRenamer tmp(descriptors_path);
-    ofstream out(tmp.path());
-    if (!out) {
-        throw std::runtime_error("Cannot create file: " + descriptors_path);
-    }
-
+    std::ostringstream out;
     auto fmts = compute_data_formats(options, env.get_arch(), max_dfbs);
 
     out << "#pragma once\n\n"
@@ -1205,9 +1208,7 @@ void generate_all_descriptors(const JitBuildEnv& env, const JitBuildOptions& opt
     emit_compute_scalar_descriptors(out, options, env.get_arch());
     out << "#endif\n";
 
-    if (!out) {
-        throw std::runtime_error("Failed to write file: " + descriptors_path);
-    }
+    write_file(options.path + "chlkc_descriptors.h", out.str());
 }
 
 }  // namespace
