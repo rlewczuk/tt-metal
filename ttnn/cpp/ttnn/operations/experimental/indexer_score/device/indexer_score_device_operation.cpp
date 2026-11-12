@@ -268,7 +268,7 @@ void validate_fused_runtime_values(const operation_attributes_t& attrs, const te
 // COMPILE-TIME args while the program hash records only that the metadata is present, so an L1
 // tensor on one dispatch and a DRAM one on the next would cache-hit a binary built for the other
 // address space and resolve the address against the wrong accessor.
-void validate_scalar_metadata_tensor(const Tensor& m, const Tensor& q, std::string_view name) {
+void validate_u32_metadata_tensor(const Tensor& m, const Tensor& q, std::string_view name) {
     TT_FATAL(
         m.storage_type() == StorageType::DEVICE && m.is_allocated(),
         "indexer_score: {} must be allocated on device",
@@ -277,13 +277,17 @@ void validate_scalar_metadata_tensor(const Tensor& m, const Tensor& q, std::stri
     TT_FATAL(m.dtype() == DataType::UINT32, "indexer_score: {} must be UINT32 (got {})", name, m.dtype());
     TT_FATAL(m.layout() == Layout::ROW_MAJOR, "indexer_score: {} must be ROW_MAJOR (got {})", name, m.layout());
     TT_FATAL(
-        m.logical_volume() == 1, "indexer_score: {} must hold exactly 1 element (got {})", name, m.logical_volume());
-    TT_FATAL(
         m.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
-        "indexer_score: {} must be interleaved (a sharded 1-element tensor would not sit at the single fixed "
+        "indexer_score: {} must be interleaved (a sharded metadata tensor would not sit at the single fixed "
         "address the kernel reads page 0 from)",
         name);
     TT_FATAL(m.memory_config().buffer_type() == BufferType::DRAM, "indexer_score: {} must be in DRAM", name);
+}
+
+void validate_scalar_metadata_tensor(const Tensor& m, const Tensor& q, std::string_view name) {
+    validate_u32_metadata_tensor(m, q, name);
+    TT_FATAL(
+        m.logical_volume() == 1, "indexer_score: {} must hold exactly 1 element (got {})", name, m.logical_volume());
 }
 
 // Validate metadata properties available without reading its device-resident value.
@@ -335,9 +339,42 @@ void validate_valid_end_metadata(const operation_attributes_t& attrs, const tens
     validate_scalar_metadata_tensor(*t.valid_end_tensor, t.q, "valid_end_tensor");
 }
 
+// The classic path's trace-safe valid length. Values are read on-device; only the containers and the
+// combinations are checked. The tensor path covers a single device with contiguous K and no slot or pooling.
+void validate_kv_len_metadata(const operation_attributes_t& attrs, const tensor_args_t& t) {
+    TT_FATAL(
+        !t.has_row_kv_len_metadata() || t.has_kv_len_metadata(),
+        "indexer_score: row_kv_len_tensor requires kv_len_tensor");
+    if (!t.has_kv_len_metadata()) {
+        return;
+    }
+    TT_FATAL(!attrs.kv_len.has_value(), "indexer_score: kv_len and kv_len_tensor are mutually exclusive");
+    TT_FATAL(
+        !attrs.has_fused_ring() && !t.has_chunk_start_metadata(),
+        "indexer_score: kv_len_tensor is supported only on the classic path (indexer_score_dsa)");
+    TT_FATAL(!selects_cache_slot(attrs, t), "indexer_score: kv_len_tensor does not support cache_batch_idx");
+    TT_FATAL(attrs.block_size == 0, "indexer_score: kv_len_tensor does not support block_size > 0");
+    TT_FATAL(attrs.num_groups == 1, "indexer_score: kv_len_tensor requires num_groups 1");
+    TT_FATAL(
+        attrs.seq_shard_axes.empty() && !attrs.has_block_cyclic() && t.q.device_storage().get_coords().size() <= 1,
+        "indexer_score: kv_len_tensor is supported on a single device with contiguous K only");
+    validate_scalar_metadata_tensor(*t.kv_len_tensor, t.q, "kv_len_tensor");
+    if (t.has_row_kv_len_metadata()) {
+        const auto& rows = *t.row_kv_len_tensor;
+        const uint32_t Sq = t.q.logical_shape()[2];
+        validate_u32_metadata_tensor(rows, t.q, "row_kv_len_tensor");
+        TT_FATAL(
+            rows.logical_volume() == Sq && rows.logical_shape()[-1] == Sq,
+            "indexer_score: row_kv_len_tensor must hold Sq={} elements in its last dim (got shape {})",
+            Sq,
+            rows.logical_shape());
+    }
+}
+
 void validate_metadata_mode(const operation_attributes_t& attrs, const tensor_args_t& t) {
     validate_chunk_start_metadata(attrs, t);
     validate_valid_end_metadata(attrs, t);
+    validate_kv_len_metadata(attrs, t);
 }
 
 // Structural checks for the trace-safe cache-slot tensor. Mirrors validate_chunk_start_metadata: the
@@ -435,6 +472,8 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         // Metadata presence selects kernels with additional CBs and accessor arguments. Its value remains dynamic.
         tensor_args.has_chunk_start_metadata(),
         tensor_args.has_valid_end_metadata(),
+        tensor_args.has_kv_len_metadata(),
+        tensor_args.has_row_kv_len_metadata(),
         // Reading the slot on-device changes the reader binary, so the PRESENCE is hashed. The layer terms
         // are NOT: cache_batch_idx is hash-excluded so one program serves every slot and layer, and hashing
         // the layer index would fork it per layer (21 programs at L78), each fork allocating two more
@@ -926,7 +965,10 @@ ttnn::Tensor launch_indexer_score(
     // layer terms below (see tensor_args_t::cache_batch_idx_tensor). nullopt = the scalar path.
     std::optional<ttnn::Tensor> cache_batch_idx_tensor = std::nullopt,
     uint32_t index_cache_num_layers = 1,
-    uint32_t index_cache_layer_idx = 0) {
+    uint32_t index_cache_layer_idx = 0,
+    // Classic-path trace-safe valid length and per-row lengths (see tensor_args_t). nullopt = unchanged.
+    std::optional<ttnn::Tensor> kv_len_tensor = std::nullopt,
+    std::optional<ttnn::Tensor> row_kv_len_tensor = std::nullopt) {
     // Decompose the seq-shard axes into the SP/TP roles the validation + causal geometry below reason about.
     const auto [cluster_axis, seq_subshard_axis] = split_seq_shard_axes(seq_shard_axes, allow_subshard);
     using OperationType = ttnn::operations::experimental::indexer_score::IndexerScoreDeviceOperation;
@@ -1155,6 +1197,8 @@ ttnn::Tensor launch_indexer_score(
     tensor_args.chunk_start_idx_tensor = std::move(chunk_start_idx_tensor);
     tensor_args.valid_end_tensor = std::move(valid_end_tensor);
     tensor_args.cache_batch_idx_tensor = std::move(cache_batch_idx_tensor);
+    tensor_args.kv_len_tensor = std::move(kv_len_tensor);
+    tensor_args.row_kv_len_tensor = std::move(row_kv_len_tensor);
     operation_attributes.index_cache_num_layers = index_cache_num_layers;
     operation_attributes.index_cache_layer_idx = index_cache_layer_idx;
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
@@ -1175,7 +1219,9 @@ ttnn::Tensor indexer_score_dsa(
     const std::optional<std::vector<uint32_t>>& seq_shard_axes,
     std::optional<uint32_t> block_cyclic_sp_axis,
     std::optional<uint32_t> block_cyclic_chunk_local,
-    bool block_cyclic_cache_tp_sharded) {
+    bool block_cyclic_cache_tp_sharded,
+    const std::optional<ttnn::Tensor>& kv_len_tensor,
+    const std::optional<ttnn::Tensor>& row_kv_len_tensor) {
     // DSA/GLM: relu, learned per-head gates, one head-summed plane, no pooling. Reads its real weights tensor.
     return launch_indexer_score(
         q,
@@ -1196,7 +1242,64 @@ ttnn::Tensor indexer_score_dsa(
         /*allow_subshard=*/true,
         block_cyclic_sp_axis,
         block_cyclic_chunk_local,
-        block_cyclic_cache_tp_sharded);
+        block_cyclic_cache_tp_sharded,
+        /*k_local=*/std::nullopt,
+        /*fused_ring=*/std::nullopt,
+        /*chunk_start_idx_tensor=*/std::nullopt,
+        /*valid_end_tensor=*/std::nullopt,
+        /*cache_batch_idx_tensor=*/std::nullopt,
+        /*index_cache_num_layers=*/1,
+        /*index_cache_layer_idx=*/0,
+        kv_len_tensor,
+        row_kv_len_tensor);
+}
+
+// The signature before kv_len_tensor / row_kv_len_tensor, for binaries built against it (ABI only; drop on
+// upstream submission). Declared here alone, so callers of the header see one signature.
+ttnn::Tensor indexer_score_dsa(
+    const ttnn::Tensor& q,
+    const ttnn::Tensor& k,
+    const ttnn::Tensor& weights,
+    std::optional<uint32_t> chunk_start_idx,
+    uint32_t key_compression_ratio,
+    const ttnn::operations::experimental::indexer_score::IndexerScoreProgramConfig& program_config,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    std::optional<uint32_t> cache_batch_idx,
+    std::optional<uint32_t> kv_len,
+    const std::optional<std::vector<uint32_t>>& seq_shard_axes,
+    std::optional<uint32_t> block_cyclic_sp_axis,
+    std::optional<uint32_t> block_cyclic_chunk_local,
+    bool block_cyclic_cache_tp_sharded);
+ttnn::Tensor indexer_score_dsa(
+    const ttnn::Tensor& q,
+    const ttnn::Tensor& k,
+    const ttnn::Tensor& weights,
+    std::optional<uint32_t> chunk_start_idx,
+    uint32_t key_compression_ratio,
+    const ttnn::operations::experimental::indexer_score::IndexerScoreProgramConfig& program_config,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    std::optional<uint32_t> cache_batch_idx,
+    std::optional<uint32_t> kv_len,
+    const std::optional<std::vector<uint32_t>>& seq_shard_axes,
+    std::optional<uint32_t> block_cyclic_sp_axis,
+    std::optional<uint32_t> block_cyclic_chunk_local,
+    bool block_cyclic_cache_tp_sharded) {
+    return indexer_score_dsa(
+        q,
+        k,
+        weights,
+        chunk_start_idx,
+        key_compression_ratio,
+        program_config,
+        compute_kernel_config,
+        cache_batch_idx,
+        kv_len,
+        seq_shard_axes,
+        block_cyclic_sp_axis,
+        block_cyclic_chunk_local,
+        block_cyclic_cache_tp_sharded,
+        std::nullopt,
+        std::nullopt);
 }
 
 ttnn::Tensor indexer_score_msa(
