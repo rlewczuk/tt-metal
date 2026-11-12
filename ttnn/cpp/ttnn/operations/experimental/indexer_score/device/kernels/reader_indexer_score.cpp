@@ -624,6 +624,30 @@ inline void read_k_chunk_streaming(
     }
 }
 
+/** Hand the bounds to compute through cb_meta_derived (its page at derived_l1, already reserved) and to the
+ *  writer through cb_meta_writer: one derivation, two single-consumer mailboxes. */
+inline void publish_metadata_bounds(
+    CircularBuffer& cb_derived, uint32_t derived_l1, const IndexerScoreMetadataBounds& bounds) {
+    CoreLocalMem<IndexerScoreMetadataBounds> mailbox(derived_l1);
+    mailbox->kv_len_tiles = bounds.kv_len_tiles;
+    mailbox->chunk_start_tiles = bounds.chunk_start_tiles;
+    mailbox->straddle_q_tile = bounds.straddle_q_tile;
+    mailbox->straddle_jump_tiles = bounds.straddle_jump_tiles;
+    clobber_all_memory();
+    cb_derived.push_back(1);
+
+    // Second copy for the writer (one derivation, two consumers -- see the factory note).
+    CircularBuffer cb_wmeta(cb_meta_writer);
+    cb_wmeta.reserve_back(1);
+    CoreLocalMem<IndexerScoreMetadataBounds> wmailbox(cb_wmeta.get_write_ptr());
+    wmailbox->kv_len_tiles = bounds.kv_len_tiles;
+    wmailbox->chunk_start_tiles = bounds.chunk_start_tiles;
+    wmailbox->straddle_q_tile = bounds.straddle_q_tile;
+    wmailbox->straddle_jump_tiles = bounds.straddle_jump_tiles;
+    clobber_all_memory();
+    cb_wmeta.push_back(1);
+}
+
 void kernel_main() {
     constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
     constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
@@ -721,7 +745,10 @@ void kernel_main() {
         span.set_valid_k_len_tiles(kv_len_tiles);
         ShardMajorWorkUnitSpan<block_cyclic, bc_chunk_local, bc_sp, fused_physical_sp> shard_span;
         shard_span.set_valid_k_len_tiles(kv_len_tiles);
-        const uint32_t band_iters = stream_heads ? max_bands : num_bands;
+        const uint32_t band_iters =
+            indexer_schedule::strided_bands
+                ? indexer_schedule::strided_band_iters(kv_len_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
+                : (stream_heads ? max_bands : num_bands);
         for (uint32_t phase = 0; phase < num_groups; ++phase) {
             auto ring_schedule = indexer_ring_schedule::for_lane<
                 fused_physical_sp,
@@ -783,7 +810,7 @@ void kernel_main() {
                     const uint32_t band = band_i;
                     const bool real_band = band < num_bands;
                     if (real_band) {
-                        span.set(group, band0 + band);
+                        span.set(group, band0 + band * schedule.band_stride);
                         // Resident q/w are multicasted once at each core's first band. This must
                         // happen even if that core's band falls past kv_len, since another column
                         // may still be waiting at the shared row rendezvous.
@@ -883,30 +910,38 @@ void kernel_main() {
         }
         kv_len_tiles = derived_kv_len_tiles < k_len_tiles ? derived_kv_len_tiles : k_len_tiles;
 
-        const IndexerScoreMetadataBounds bounds{
-            .kv_len_tiles = kv_len_tiles,
-            .chunk_start_tiles = geom.chunk_start_tiles,
-            .straddle_q_tile = geom.straddle_q_tile,
-            .straddle_jump_tiles = geom.straddle_jump_tiles,
-        };
-        CoreLocalMem<IndexerScoreMetadataBounds> mailbox(derived_l1);
-        mailbox->kv_len_tiles = bounds.kv_len_tiles;
-        mailbox->chunk_start_tiles = bounds.chunk_start_tiles;
-        mailbox->straddle_q_tile = bounds.straddle_q_tile;
-        mailbox->straddle_jump_tiles = bounds.straddle_jump_tiles;
-        clobber_all_memory();
-        cb_derived.push_back(1);
+        publish_metadata_bounds(
+            cb_derived,
+            derived_l1,
+            {
+                .kv_len_tiles = kv_len_tiles,
+                .chunk_start_tiles = geom.chunk_start_tiles,
+                .straddle_q_tile = geom.straddle_q_tile,
+                .straddle_jump_tiles = geom.straddle_jump_tiles,
+            });
+    }
 
-        // Second copy for the writer (one derivation, two consumers -- see the factory note).
-        CircularBuffer cb_wmeta(cb_meta_writer);
-        cb_wmeta.reserve_back(1);
-        CoreLocalMem<IndexerScoreMetadataBounds> wmailbox(cb_wmeta.get_write_ptr());
-        wmailbox->kv_len_tiles = bounds.kv_len_tiles;
-        wmailbox->chunk_start_tiles = bounds.chunk_start_tiles;
-        wmailbox->straddle_q_tile = bounds.straddle_q_tile;
-        wmailbox->straddle_jump_tiles = bounds.straddle_jump_tiles;
-        clobber_all_memory();
-        cb_wmeta.push_back(1);
+    if constexpr (!fused_ring_enabled && metadata_mode) {
+        // Classic kv_len_tensor path: the valid length is read on the device at each dispatch, so a trace
+        // replay picks up the tensor's current value. Prefix = min(ceil32(value), T). The causal values stay
+        // host runtime args (meta_rt_base + 1..3); they ride the same mailboxes so compute and the writer read
+        // all four bounds as on the ring path.
+        CircularBuffer cb_derived(cb_meta_derived);
+        cb_derived.reserve_back(1);
+        const uint32_t derived_l1 = cb_derived.get_write_ptr();
+        const uint32_t kv_len = trace_metadata::read_metadata_scalar_u32(
+            noc, meta_args, get_common_arg_val<uint32_t>(meta_rt_base + 0), derived_l1);
+        const uint32_t tiles = kv_len / 32 + (kv_len % 32 != 0 ? 1 : 0);
+        kv_len_tiles = tiles < k_len_tiles ? tiles : k_len_tiles;
+        publish_metadata_bounds(
+            cb_derived,
+            derived_l1,
+            {
+                .kv_len_tiles = kv_len_tiles,
+                .chunk_start_tiles = get_common_arg_val<uint32_t>(meta_rt_base + 1),
+                .straddle_q_tile = get_common_arg_val<uint32_t>(meta_rt_base + 2),
+                .straddle_jump_tiles = get_common_arg_val<uint32_t>(meta_rt_base + 3),
+            });
     }
 
     if constexpr (fused_ring_enabled) {
