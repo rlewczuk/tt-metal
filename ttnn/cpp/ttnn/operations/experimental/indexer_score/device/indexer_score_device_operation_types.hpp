@@ -161,6 +161,15 @@ struct tensor_args_t {
     // mirroring TtIndexer's own host formula. Mutually exclusive with the scalar cache_batch_idx.
     std::optional<Tensor> cache_batch_idx_tensor{std::nullopt};
     bool has_cache_slot_metadata() const { return cache_batch_idx_tensor.has_value(); }
+    // TRACE-SAFE valid length (classic path): a 1-element uint32 DRAM tensor read on-device at each dispatch.
+    // The valid prefix is min(ceil32(value), T); the bands are dealt strided over the cores, so the work scales
+    // with it. Mutually exclusive with the scalar kv_len.
+    std::optional<Tensor> kv_len_tensor{std::nullopt};
+    bool has_kv_len_metadata() const { return kv_len_tensor.has_value(); }
+    // Sq uint32 per-row lengths (requires kv_len_tensor): column t of query row s is written -inf when
+    // t >= row_kv_len[s].
+    std::optional<Tensor> row_kv_len_tensor{std::nullopt};
+    bool has_row_kv_len_metadata() const { return row_kv_len_tensor.has_value(); }
 };
 
 using tensor_return_value_t = Tensor;

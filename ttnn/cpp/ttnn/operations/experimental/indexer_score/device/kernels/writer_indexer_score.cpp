@@ -33,21 +33,47 @@ constexpr auto writer_out_args_probe = TensorAccessorArgs<num_common_ct_args + 6
 constexpr uint32_t metadata_args_base = writer_out_args_probe.next_compile_time_args_offset();
 constexpr bool chunk_start_from_metadata = get_compile_time_arg_val(metadata_args_base) != 0;
 constexpr uint32_t cb_meta_writer = get_compile_time_arg_val(metadata_args_base + 1);
+// Per-row lengths of the kv_len_tensor path: Sq u32 read once per dispatch into the writer-private
+// cb_row_kv_len; column t of query row s is written -inf when t >= row_kv_len[s]. Its CT args follow the
+// metadata block and its address is the common arg after the writer's.
+#ifdef INDEXER_SCORE_ROW_KV_LEN
+constexpr bool row_kv_len_on = true;
+constexpr uint32_t cb_row_kv_len = get_compile_time_arg_val(metadata_args_base + 2);
+constexpr auto row_kv_len_args = TensorAccessorArgs<metadata_args_base + 3>();
+#else
+constexpr bool row_kv_len_on = false;
+#endif
 
 constexpr uint32_t frag_bytes = tt::constants::TILE_WIDTH * sizeof(uint16_t);  // one bf16 tile row
 
 /** Scatter one KC-wide strip into 32 output rows from page `page_row_start`, col tile k_tile_start (1
- *  async_write/row). `valid_w` = in-bounds tiles (< KC on a partial last unit); the CB always pops full KC. */
+ *  async_write/row). `valid_w` = in-bounds tiles (< KC on a partial last unit); the CB always pops full KC.
+ *  With row_kv_len_on, row rr's columns at or past row_kv_len[q_seq_row0 + rr] are set to -inf in L1 first. */
 template <typename OutAcc>
 inline void write_strip(
-    Noc noc, const OutAcc& out_acc, uint32_t page_row_start, uint32_t k_tile_start, uint32_t valid_w) {
+    Noc noc,
+    const OutAcc& out_acc,
+    uint32_t page_row_start,
+    uint32_t k_tile_start,
+    uint32_t valid_w,
+    uint32_t q_seq_row0 = 0,
+    const volatile tt_l1_ptr uint32_t* row_kv_len = nullptr) {
     CircularBuffer cb(cb_out_strip);
     cb.wait_front(k_tiles_per_unit);  // always pop the full KC strip
     if (valid_w != 0) {               // 0 when the cell is entirely past valid kv_len
         uint32_t src = cb.get_read_ptr();
         const uint32_t row_pitch = k_tiles_per_unit * frag_bytes;  // strip row stride (full KC)
         const uint32_t write_bytes = valid_w * frag_bytes;         // only in-bounds columns
+        const uint32_t col0 = k_tile_start * tt::constants::TILE_WIDTH;
+        const uint32_t cols = valid_w * tt::constants::TILE_WIDTH;
         for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
+            if constexpr (row_kv_len_on) {
+                const uint32_t len = row_kv_len[q_seq_row0 + rr];
+                auto* row = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src);
+                for (uint32_t c = len > col0 ? len - col0 : 0; c < cols; ++c) {
+                    row[c] = 0xFF80;  // bf16 -inf
+                }
+            }
             noc.async_write(
                 CoreLocalMem<uint32_t>(src),
                 out_acc,
@@ -270,21 +296,41 @@ void kernel_main() {
 
     Noc noc;
 
+    // Output [B, num_out_groups, Sq, T]: plane g occupies rows [g*Sq, (g+1)*Sq). Compute pushes
+    // num_out_groups * QC strips per cell in g-major order; drain them the same way.
+    constexpr uint32_t sq_rows = q_len_tiles * tt::constants::TILE_HEIGHT;  // rows per plane (Sq)
+
+    const volatile tt_l1_ptr uint32_t* row_kv_len = nullptr;
+#ifdef INDEXER_SCORE_ROW_KV_LEN
+    {
+        constexpr uint32_t row_bytes = sq_rows * sizeof(uint32_t);
+        CircularBuffer rows_cb(cb_row_kv_len);
+        rows_cb.reserve_back(1);  // writer-private scratch, never pushed
+        const uint32_t rows_l1 = rows_cb.get_write_ptr();
+        const auto rows_acc =
+            TensorAccessor(row_kv_len_args, get_common_arg_val<uint32_t>(indexer_common::writer::Count), row_bytes);
+        noc.async_read(rows_acc, CoreLocalMem<uint8_t>(rows_l1), row_bytes, {.page_id = 0}, {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();  // the same L1 is reread every dispatch
+        row_kv_len = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(rows_l1);
+    }
+#endif
+
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(kv_len_tiles);
     ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp> shard_span;
     shard_span.set_valid_k_len_tiles(kv_len_tiles);
 
-    // Output [B, num_out_groups, Sq, T]: plane g occupies rows [g*Sq, (g+1)*Sq). Compute pushes
-    // num_out_groups * QC strips per cell in g-major order; drain them the same way.
-    constexpr uint32_t sq_rows = q_len_tiles * tt::constants::TILE_HEIGHT;  // rows per plane (Sq)
-
+    const uint32_t band_iters =
+        indexer_schedule::strided_bands
+            ? indexer_schedule::strided_band_iters(kv_len_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
+            : num_bands;
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
         auto ring_schedule = indexer_ring_schedule::
             for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols, schedule_rotate>(
                 band0);
         const uint32_t group = row_group0 + phase * group_stride;
-        for (uint32_t band_i = 0; band_i < num_bands; ++band_i) {
+        for (uint32_t band_i = 0; band_i < band_iters; ++band_i) {
             uint32_t band = band_i;
             uint32_t k_tile0 = 0;
             uint32_t valid_w = 0;
@@ -297,7 +343,7 @@ void kernel_main() {
                 k_tile0 = physical_start;
                 valid_w = shard_span.k_tiles();
             } else {
-                span.set(group, band0 + band);
+                span.set(group, band0 + band * schedule.band_stride);
                 k_tile0 = span.k_tile_start();
                 valid_w = span.k_tiles();
             }
@@ -330,7 +376,7 @@ void kernel_main() {
                         if constexpr (fused_ring_enabled && shard_block_cyclic) {
                             write_shard_major_strip(noc, out_acc, page_row_start, shard_span, valid_w);
                         } else {
-                            write_strip(noc, out_acc, page_row_start, k_tile0, valid_w);
+                            write_strip(noc, out_acc, page_row_start, k_tile0, valid_w, q_seq_row0, row_kv_len);
                         }
                     }
                 }

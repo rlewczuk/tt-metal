@@ -542,8 +542,11 @@ void kernel_main() {
     // group-OUTER, band-INNER: q/w resident for a group's whole band run; each band is one QC x KC unit.
     // A partial last band (valid < KC) is masked in stamp_masked_suffix. Streaming pads the loop to
     // max_bands for q-mcast lockstep: a phantom band [num_bands, max_bands) only drains the re-issued q
-    // (no k/compute/output). Resident never pads.
-    const uint32_t band_iters = stream_heads ? max_bands : num_bands;
+    // (no k/compute/output). Resident never pads. The strided deal runs the same runtime count on every core.
+    const uint32_t band_iters =
+        indexer_schedule::strided_bands
+            ? indexer_schedule::strided_band_iters(kv_len_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
+            : (stream_heads ? max_bands : num_bands);
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
         auto ring_schedule = indexer_ring_schedule::
             for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols, schedule_rotate>(
@@ -560,7 +563,7 @@ void kernel_main() {
                 shard_span.set(group, physical_start, k_len_tiles / shard_physical_sp);
                 k_tiles_in_unit = shard_span.k_tiles();
             } else {
-                span.set(group, band0 + band);
+                span.set(group, band0 + band * schedule.band_stride);
                 k_tiles_in_unit = span.k_tiles();
             }
             if constexpr (stream_heads) {

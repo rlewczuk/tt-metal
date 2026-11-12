@@ -109,7 +109,12 @@ ttnn::Tensor indexer_score_dsa(
     const std::optional<std::vector<uint32_t>>& seq_shard_axes = std::nullopt,
     std::optional<uint32_t> block_cyclic_sp_axis = std::nullopt,
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
-    bool block_cyclic_cache_tp_sharded = false);
+    bool block_cyclic_cache_tp_sharded = false,
+    // Trace-safe valid length, read on-device at each dispatch: 1-element uint32; prefix min(ceil32(value), T),
+    // work proportional to it. Excludes kv_len; single-device contiguous K only.
+    const std::optional<ttnn::Tensor>& kv_len_tensor = std::nullopt,
+    // Sq uint32 per-row lengths: column t of row s is -inf when t >= row_kv_len[s]. Requires kv_len_tensor.
+    const std::optional<ttnn::Tensor>& row_kv_len_tensor = std::nullopt);
 
 // MiniMax-M3 MSA (ttnn.experimental.indexer_score_msa):
 //   score[b, g, s, t] = sum_{h in group g} (q[b,h,s,:] . k[b,t,:]) * scale

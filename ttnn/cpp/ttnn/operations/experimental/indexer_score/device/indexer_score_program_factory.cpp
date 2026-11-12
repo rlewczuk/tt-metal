@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <unordered_map>
 #include <string>
 #include <utility>
@@ -27,6 +28,19 @@
 #include "kernels/indexer_score_work_split.hpp"  // shared host/device causal work-split formula
 
 namespace ttnn::operations::experimental::indexer_score::program {
+
+namespace {
+// The reader's metadata words of the kv_len_tensor path, at meta_rt_base = reader::ChunkMetadata (slots
+// the classic path leaves unused): the tensor's address, then the causal values the reader forwards to the
+// mailboxes.
+void set_kv_len_tensor_args(uint32_t* reader_args, const Tensor& kv_len_tensor, const DeviceCausalGeometry& geom) {
+    uint32_t* meta = reader_args + indexer_common::reader::ChunkMetadata;
+    meta[0] = kv_len_tensor.buffer()->address();
+    meta[1] = geom.chunk_start_tiles;
+    meta[2] = geom.straddle_q_tile;
+    meta[3] = geom.straddle_jump_tiles;
+}
+}  // namespace
 
 // Banded-product schedule: the work space (group_count q-row-groups x band_count k-bands) tiles onto a
 // rows_used x cols_used core rectangle -- groups -> rows (q/w mcast along a row), bands -> columns (k
@@ -240,6 +254,31 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
     make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
 
+    // kv_len_tensor: the reader reads the length on the device and hands it, with the host's causal values, to
+    // compute and the writer through two mailboxes (as the ring factory's metadata mode). row_kv_len_tensor:
+    // the writer reads the Sq row lengths into its own scratch CB. Allocated after the shared CB slots.
+    const bool has_kv_len_tensor = tensors.has_kv_len_metadata();
+    const bool has_row_kv_len = tensors.has_row_kv_len_metadata();
+    const auto make_u32_cb = [&](uint32_t bytes) {
+        const uint32_t idx = next_cb_index++;
+        tt::tt_metal::CreateCircularBuffer(
+            program,
+            core_ranges,
+            tt::tt_metal::CircularBufferConfig(bytes, {{idx, tt::DataFormat::UInt32}}).set_page_size(idx, bytes));
+        return idx;
+    };
+    const uint32_t cb_meta_derived = has_kv_len_tensor ? make_u32_cb(64) : 0u;
+    const uint32_t cb_meta_writer = has_kv_len_tensor ? make_u32_cb(64) : 0u;
+    const uint32_t cb_row_kv_len = has_row_kv_len ? make_u32_cb(Sq * sizeof(uint32_t)) : 0u;
+    std::map<std::string, std::string> defines;
+    if (has_kv_len_tensor) {
+        defines["INDEXER_SCORE_STRIDED_BANDS"] = "1";
+    }
+    std::map<std::string, std::string> writer_defines = defines;
+    if (has_row_kv_len) {
+        writer_defines["INDEXER_SCORE_ROW_KV_LEN"] = "1";
+    }
+
     // Common dimensions (including compressed-key ratio), then CB indices. chunk_t stays a runtime arg.
     std::vector<uint32_t> common_ct = {Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio};
     common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
@@ -294,16 +333,18 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     reader_ct.insert(reader_ct.end(), {0u, 0u, 0u, 0u});
     reader_ct.push_back(0u);  // partial all-gather readiness off (non-fused path)
     reader_ct.push_back(1u);  // unused physical SP size
-    // Chunk-start metadata is fused-ring only (validate rejects it here), but the SAME reader binary
-    // serves both factories, so the block must exist on this path too -- an absent compile arg is a hard
-    // build error in the kernel, not a default. Fixed width: flag, rt base, two CBs, Sq, rotation-exact
-    // flag, then a placeholder accessor. Pushed AFTER partial readiness AND after #55617's physical SP
-    // size, matching the reader's meta_ct_base.
-    reader_ct.push_back(0u);
-    // 6 zeros: rt base, two CBs, Sq, rotation-exact flag, key-stripe split. The split is only read on the
-    // metadata path (rejected here), so 0 is inert -- but the WIDTH must match the reader.
-    reader_ct.insert(reader_ct.end(), 6, 0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    // The metadata block the SAME reader binary shares with the fused factory -- an absent compile arg is a
+    // hard build error in the kernel, not a default. Fixed width: flag, rt base, two CBs, Sq, rotation-exact
+    // flag, key-stripe split, then the accessor. Pushed AFTER partial readiness AND after #55617's physical
+    // SP size, matching the reader's meta_ct_base. Here the mode reads kv_len_tensor (chunk-start metadata
+    // is fused-ring only); Sq, the rotation flag and the split are not read on this path.
+    reader_ct.push_back(has_kv_len_tensor ? 1u : 0u);
+    reader_ct.push_back(has_kv_len_tensor ? static_cast<uint32_t>(indexer_common::reader::ChunkMetadata) : 0u);
+    reader_ct.push_back(cb_meta_derived);
+    reader_ct.push_back(cb_meta_writer);
+    reader_ct.insert(reader_ct.end(), 3, 0u);
+    tt::tt_metal::TensorAccessorArgs(has_kv_len_tensor ? *tensors.kv_len_tensor->buffer() : *q.buffer())
+        .append_to(reader_ct);
     // Cache-slot metadata, same discipline minus the presence flag: rt base, pages-per-slot, mailbox CB,
     // cache extent, then a placeholder accessor.
     reader_ct.insert(reader_ct.end(), 4, 0u);
@@ -324,8 +365,12 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     writer_ct.push_back(1u);  // unused logical key stripe count
     writer_ct.push_back(1u);  // unused physical SP size
     tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
-    writer_ct.push_back(0u);
-    writer_ct.push_back(0u);
+    writer_ct.push_back(has_kv_len_tensor ? 1u : 0u);  // bounds from the reader's mailbox
+    writer_ct.push_back(cb_meta_writer);
+    if (has_row_kv_len) {  // read only under INDEXER_SCORE_ROW_KV_LEN
+        writer_ct.push_back(cb_row_kv_len);
+        tt::tt_metal::TensorAccessorArgs(*tensors.row_kv_len_tensor->buffer()).append_to(writer_ct);
+    }
 
     std::vector<uint32_t> compute_ct = common_ct;
     compute_ct.push_back(qk_subblock_h);
@@ -335,14 +380,14 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // Fused single-head fast path: plane_heads==1, no ReLU, bf16 q (the gate is applied to q in place, so
     // bfp8 q falls back). GLM/DSv32 and bfp8-q MSA fall back, byte-identical.
     compute_ct.push_back(fuse_single ? 1u : 0u);
-    compute_ct.push_back(fused_stream_k ? 1u : 0u);  // fused: incremental k wait (stream) vs whole-chunk
-    compute_ct.push_back(0u);                        // fused_ring off
-    compute_ct.push_back(0u);                        // shard-major block-cyclic mapping off
-    compute_ct.push_back(1u);                        // unused block-cyclic run width
-    compute_ct.push_back(1u);                        // unused logical key stripe count
-    compute_ct.push_back(1u);                        // unused physical SP size
-    compute_ct.push_back(0u);                        // trace-safe metadata off
-    compute_ct.push_back(0u);                        // metadata CB unused
+    compute_ct.push_back(fused_stream_k ? 1u : 0u);     // fused: incremental k wait (stream) vs whole-chunk
+    compute_ct.push_back(0u);                           // fused_ring off
+    compute_ct.push_back(0u);                           // shard-major block-cyclic mapping off
+    compute_ct.push_back(1u);                           // unused block-cyclic run width
+    compute_ct.push_back(1u);                           // unused logical key stripe count
+    compute_ct.push_back(1u);                           // unused physical SP size
+    compute_ct.push_back(has_kv_len_tensor ? 1u : 0u);  // bounds from the reader's mailbox (kv_len_tensor)
+    compute_ct.push_back(cb_meta_derived);
 
     const std::unordered_map<std::string, uint32_t> schedule_args{
         {"schedule_blocks", num_blocks},
@@ -358,12 +403,12 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         program,
         kdir + "reader_indexer_score.cpp",
         core_ranges,
-        tt::tt_metal::ReaderDataMovementConfig(reader_ct, {}, schedule_args));
+        tt::tt_metal::ReaderDataMovementConfig(reader_ct, defines, schedule_args));
     auto writer_id = tt::tt_metal::CreateKernel(
         program,
         kdir + "writer_indexer_score.cpp",
         core_ranges,
-        tt::tt_metal::WriterDataMovementConfig(writer_ct, {}, schedule_args));
+        tt::tt_metal::WriterDataMovementConfig(writer_ct, writer_defines, schedule_args));
     auto compute_id = tt::tt_metal::CreateKernel(
         program,
         kdir + "compute_indexer_score.cpp",
@@ -374,6 +419,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
             .dst_full_sync_en = dst_full_sync_en,
             .math_approx_mode = math_approx_mode,
             .compile_args = compute_ct,
+            .defines = defines,
             .named_compile_args = schedule_args});
 
     // One core identity per kernel; geometry and multicast axes are shared.
@@ -383,14 +429,19 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const std::array<uint32_t, 6> reader_prefix = {
         q.buffer()->address(), k.buffer()->address(), w.buffer()->address(), 0u, k_batch_page_offset, kv_len_tiles};
     std::copy(reader_prefix.begin(), reader_prefix.end(), reader_values.begin());
+    if (has_kv_len_tensor) {
+        set_kv_len_tensor_args(reader_values.data(), *tensors.kv_len_tensor, geom);
+    }
     append_multicast_axes(reader_values, phys);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
     tt::tt_metal::SetCommonRuntimeArgs(
         program, compute_id, {kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
-    tt::tt_metal::SetCommonRuntimeArgs(
-        program,
-        writer_id,
-        {out.buffer()->address(), kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+    std::vector<uint32_t> writer_values = {
+        out.buffer()->address(), kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles};
+    if (has_row_kv_len) {
+        writer_values.push_back(tensors.row_kv_len_tensor->buffer()->address());  // writer::Count
+    }
+    tt::tt_metal::SetCommonRuntimeArgs(program, writer_id, writer_values);
     for (uint32_t row = 0; row < rows_used; ++row) {
         for (uint32_t col = 0; col < cols_used; ++col) {
             const CoreCoord core{col, row};
@@ -461,6 +512,12 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
         std::copy(causal_values.begin(), causal_values.end(), compute_args.data());
         writer_args[indexer_common::writer::Output] = out_address;
         std::copy(causal_values.begin(), causal_values.end(), writer_args.data() + indexer_common::writer::KvLength);
+        if (tensors.has_kv_len_metadata()) {
+            set_kv_len_tensor_args(reader_args.data(), *tensors.kv_len_tensor, geom);
+        }
+        if (tensors.has_row_kv_len_metadata()) {
+            writer_args[indexer_common::writer::Count] = tensors.row_kv_len_tensor->buffer()->address();
+        }
     }
 }
 
