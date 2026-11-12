@@ -827,6 +827,46 @@ def test_indexer_score_kv_len_tensor_rejects(device, expect_error):
         run(row_kv_len_tensor=rows)
 
 
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="perf test - run locally")
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 64 * 1024 * 1024}], indirect=True)
+def test_indexer_score_kv_len_tensor_time(device, kv_len_tensor_large_inputs):
+    """Work scales with the valid prefix: at the decode shapes, kv_len_tensor = 8,448 takes at most 20 % of
+    kv_len_tensor = 131,104. Each time is a trace of 20 back-to-back calls, one warm replay, then the median
+    of 5 timed replays / 20; logged with the call without the tensors."""
+    call = _large_call(device, kv_len_tensor_large_inputs)
+    calls, timed = 20, 5
+
+    def time_us(**kw):
+        call(**kw).deallocate()  # compile outside the capture
+        ttnn.synchronize_device(device)
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        outs = [call(**kw) for _ in range(calls)]
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+        try:
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(device)
+            walls = []
+            for _ in range(timed):
+                start = time.perf_counter()
+                ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+                ttnn.synchronize_device(device)
+                walls.append(time.perf_counter() - start)
+        finally:
+            ttnn.release_trace(device, trace_id)
+        for out in outs:
+            out.deallocate()
+        return sorted(walls)[timed // 2] / calls * 1e6
+
+    short = time_us(kv_len_tensor=_u32([8448], device))
+    full = time_us(kv_len_tensor=_u32([KV_T_LARGE["t"]], device))
+    plain = time_us()
+    logger.info(
+        f"indexer_score kv_len_tensor time: 8448 -> {short:.1f} us, 131104 -> {full:.1f} us, no tensor -> "
+        f"{plain:.1f} us; 8448/131104 {short / full:.3f}, 131104/no tensor {full / plain:.3f}"
+    )
+    assert short <= 0.20 * full, f"kv_len_tensor 8448 takes {short:.1f} us, over 20 % of {full:.1f} us"
+
+
 @pytest.mark.parametrize("case_id, heads", GLX_CASES, ids=GLX_IDS)
 def test_indexer_score_determinism(device, case_id, heads):
     """Determinism on the deployments (sp_rank 7, bf16 q + bfp8 k). The op feeds a downstream top-k, so any
