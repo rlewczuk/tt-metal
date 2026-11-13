@@ -350,6 +350,18 @@ bool FDMeshCommandQueue::record_watcher_error_in_test_mode(ChipId device_id) {
     }
 }
 
+namespace {
+
+void spin_pause() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
+}  // namespace
+
 void FDMeshCommandQueue::wait_for_outstanding_reads(std::unique_lock<std::mutex>& reads_processed_lock) {
     const auto predicate = [this] { return num_outstanding_reads_.load() == 0 || thread_exception_state_.load(); };
 
@@ -362,6 +374,19 @@ void FDMeshCommandQueue::wait_for_outstanding_reads(std::unique_lock<std::mutex>
                 return;
             }
             reads_processed_cv_.wait_for(reads_processed_lock, poll_interval, predicate);
+        }
+    } else if (rtoptions.get_host_spin_wait_cq(id_)) {
+        // TT_METAL_HOST_SPIN_WAIT_CQS: spin instead of sleeping, so the reader thread's notify_one wakes
+        // no sleeping thread. The reader holds the mutex across its fetch_sub and notify_one, so the
+        // mutex is retaken by a try_lock spin: a lock() there would often put this thread to sleep on it.
+        while (!predicate()) {
+            reads_processed_lock.unlock();
+            while (!predicate()) {
+                spin_pause();
+            }
+            while (!reads_processed_lock.try_lock()) {
+                spin_pause();
+            }
         }
     } else {
         reads_processed_cv_.wait(reads_processed_lock, predicate);

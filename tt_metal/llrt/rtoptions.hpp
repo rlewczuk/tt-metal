@@ -284,6 +284,9 @@ class RunTimeOptions {
     // Firmware throttler TDP limit [W] to apply when the cluster opens, or the restore sentinel.
     std::optional<uint32_t> tdp_limit_watts;
 
+    // Bit i set: host waits for reads on command queue i spin instead of sleeping (TT_METAL_HOST_SPIN_WAIT_CQS).
+    uint32_t host_spin_wait_cq_mask = 0;
+
     bool skip_loading_fw = false;
 
     bool jit_analytics_enabled = false;
@@ -792,6 +795,8 @@ public:
 
     std::optional<uint32_t> get_tdp_limit_watts() const { return tdp_limit_watts; }
     void set_tdp_limit_watts(std::optional<uint32_t> limit_watts) { tdp_limit_watts = limit_watts; }
+
+    bool get_host_spin_wait_cq(uint32_t cq_id) const { return cq_id < 32 && ((host_spin_wait_cq_mask >> cq_id) & 1u); }
 
     std::string get_visible_devices() const { return visible_devices; }
     std::string get_arch_name() const { return arch_name; }
