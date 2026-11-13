@@ -127,6 +127,7 @@ enum class EnvVarID {
     TT_METAL_MEASURE_DFB_INIT_TIME,  // Temporary DFB init rdcycle instrumentation (deprecate once device profiler
                                      // covers this).
     TT_METAL_TDP_LIMIT_WATTS,        // Firmware throttler TDP limit [W] (Blackhole)
+    TT_METAL_HOST_SPIN_WAIT_CQS,     // Command queues whose host waits for reads spin instead of sleeping
 
     // ========================================
     // PROFILING & PERFORMANCE
@@ -1018,6 +1019,30 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                 TT_THROW("TT_METAL_TDP_LIMIT_WATTS must be a watt count: {}", value);
             } catch (const std::out_of_range&) {
                 TT_THROW("TT_METAL_TDP_LIMIT_WATTS value out of range: {}", value);
+            }
+            break;
+        }
+
+        // TT_METAL_HOST_SPIN_WAIT_CQS
+        // Comma-separated command queue ids whose host-side waits for outstanding reads (blocking reads,
+        // Finish, blocking event records) spin on the calling thread instead of sleeping on a condition
+        // variable. Saves the wake-up of a sleeping thread (microseconds, more from deep idle states) per
+        // wait, at the cost of a busy core while waiting. An empty value is treated as unset.
+        // Default: unset (every queue sleeps)
+        // Usage: export TT_METAL_HOST_SPIN_WAIT_CQS=0
+        case EnvVarID::TT_METAL_HOST_SPIN_WAIT_CQS: {
+            this->host_spin_wait_cq_mask = 0;
+            std::stringstream ids(value);
+            std::string token;
+            while (std::getline(ids, token, ',')) {
+                token = trim_copy(token);
+                if (token.empty()) {
+                    continue;
+                }
+                const auto cq_id = parse_int_token<long long>(token, "TT_METAL_HOST_SPIN_WAIT_CQS");
+                TT_FATAL(
+                    cq_id >= 0 && cq_id < 32, "TT_METAL_HOST_SPIN_WAIT_CQS: command queue id out of range: {}", token);
+                this->host_spin_wait_cq_mask |= 1u << cq_id;
             }
             break;
         }
