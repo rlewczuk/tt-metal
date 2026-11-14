@@ -174,6 +174,32 @@ FORCE_INLINE void mark_neginf_indices(uint32_t dst) {
 // One word of the reader-to-compute mailbox.
 FORCE_INLINE uint32_t mailbox_word(uint32_t meta_cb, uint32_t word) { return read_tile_value(meta_cb, 0, word); }
 
+#ifdef TRISC_MATH
+// Adds base to every index word of the final survivor, the UINT32 words one sequence past its values -- the lanes
+// mark_neginf_indices pairs with them, walked the same way (ADDR_MOD_0 steps two rows, as its init sets).
+template <uint32_t K>
+inline void add_index_base_sfpu(uint32_t base) {
+    using namespace ckernel;
+    constexpr uint32_t indices_offset = (K == 2048 ? 2 : 1) * 64;
+    constexpr uint32_t iterations = (K == 512 ? 1 : K == 1024 ? 2 : 4) * 16;
+    TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, base & 0xFFFF);
+    TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, base >> 16);
+    for (uint32_t i = 0; i < iterations; ++i) {
+        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, indices_offset);
+        TTI_SFPIADD(0, p_sfpu::LREG2, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_0, indices_offset);
+    }
+}
+#endif
+
+// A range row's ids are absolute: start plus the row-relative id. Adding one constant keeps the merge order, and
+// the -inf lanes marked after it become sentinels as before.
+template <uint32_t K>
+FORCE_INLINE void add_row_start(uint32_t dst, uint32_t start) {
+    topk_large_indices_mark_neginf_indices_init();
+    MATH((_llk_math_eltwise_unary_sfpu_params_(add_index_base_sfpu<K>, dst, VectorMode::RC_custom, start)));
+}
+
 // MATH raises the two Tensix semaphores it shares with PACK to the token depth the schedule needs (their
 // default max of 1 would saturate), then posts MATH_PACK to hand Dst over. The separate "MATH's SFPU init is
 // done" token is the first post inside the row schedule, not this one.
@@ -505,8 +531,11 @@ void kernel_main() {
     constexpr bool row_split = get_named_compile_time_arg_val("row_split") != 0;
     constexpr bool split_whole_rows = get_named_compile_time_arg_val("split_whole_rows") != 0;
     constexpr bool long_rows = get_named_compile_time_arg_val("long_rows") != 0;
-    const bool has_split = row_split && get_arg_val<uint32_t>(topk_core_args::compute_has_split) != 0;
-    const bool second_half = row_split && get_arg_val<uint32_t>(topk_core_args::compute_second_half) != 0;
+    // A range program has its own per-core args (topk_range_core_args) and reads none of these.
+    constexpr bool row_ranges = get_named_compile_time_arg_val("row_ranges") != 0;
+    constexpr bool block_split = row_split && !row_ranges;
+    const bool has_split = block_split && get_arg_val<uint32_t>(topk_core_args::compute_has_split) != 0;
+    const bool second_half = block_split && get_arg_val<uint32_t>(topk_core_args::compute_second_half) != 0;
     const bool sends_survivor = has_split && second_half;
     const bool receives_survivor = has_split && !second_half;
     const uint32_t search_len = get_common_arg_val<uint32_t>(topk_common_args::compute_search_length);
@@ -533,6 +562,83 @@ void kernel_main() {
 
     compute_kernel_hw_startup(input_cb, indices_cb);
     pack_untilize_dest_init<tiles_per_sequence<K>, tiles_per_sequence<K>>(indices_cb);
+
+    if constexpr (row_ranges) {
+        // Every row is reduced as a one-row call reduces it: whole on one thread, or one half of it on a core
+        // pair, with the bounds and the role the reader derived from the row's own range.
+        static_assert(!split_whole_rows && !has_acc_cb, "a range program carries no MATH/PACK split body");
+        constexpr uint32_t first_chunk_word = offsetof(TopkRangeRowBounds, first_chunk) / sizeof(uint32_t);
+        constexpr uint32_t num_chunks_word = offsetof(TopkRangeRowBounds, num_chunks) / sizeof(uint32_t);
+        constexpr uint32_t tail_word = offsetof(TopkRangeRowBounds, tail_elements) / sizeof(uint32_t);
+        constexpr uint32_t mode_word = offsetof(TopkRangeRowBounds, mode) / sizeof(uint32_t);
+        constexpr uint32_t start_word = offsetof(TopkRangeRowBounds, start) / sizeof(uint32_t);
+        const uint32_t range_rows = get_arg_val<uint32_t>(topk_range_core_args::compute_num_rows);
+        CircularBuffer mailbox(meta_cb);
+        CircularBuffer input(input_cb);
+        CircularBuffer indices(indices_cb);
+        CircularBuffer landing(landing_cb);
+        CircularBuffer send(send_cb);
+        for (uint32_t row = 0; row < range_rows; ++row) {
+            mailbox.wait_front(1);
+            const uint32_t first_chunk = mailbox_word(meta_cb, first_chunk_word);
+            const uint32_t row_chunks = mailbox_word(meta_cb, num_chunks_word);
+            const uint32_t row_tail = mailbox_word(meta_cb, tail_word);
+            const auto mode = static_cast<TopkRangeRowMode>(mailbox_word(meta_cb, mode_word));
+            const uint32_t start = mailbox_word(meta_cb, start_word);
+            mailbox.pop_front(1);
+            if (mode == TopkRangeRowMode::Skip) {
+                continue;
+            }
+            const bool row_sends = mode == TopkRangeRowMode::Send;
+            const bool row_receives = mode == TopkRangeRowMode::Receive;
+
+            tile_regs_acquire();
+            if constexpr (body_mode == ComputeBodyMode::FusedSegmented) {
+                reduce_segmented_row<K>(input, first_chunk, row_chunks, row_tail, row_sends);
+            } else if constexpr (body_mode == ComputeBodyMode::FusedEndToEnd) {
+                reduce_fused_row<K>(input, first_chunk, row_chunks, row_tail, row_sends);
+            } else {
+                // Classic has no halved form, so its rows are always whole.
+                reduce_classic_row<K>(input, row_chunks, row_tail);
+            }
+            if (row_receives) {
+                merge_landed_survivor<K>(landing, input_cb);
+            }
+            if (row_sends) {
+                tile_regs_commit();
+                tile_regs_wait();
+                // Raw tile pack so the partner can unpack the survivor straight back into DST.
+                send.reserve_back(survivor_tiles);
+                pack_untilize_uninit(send_cb);
+                pack_reconfig_data_format(send_cb);
+                for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
+                    pack_tile(final_survivor + tile, send_cb);
+                }
+                send.push_back(survivor_tiles);
+            } else {
+                add_row_start<K>(final_survivor, start);
+                mark_neginf_indices<K>(final_survivor);
+                materialize_index_rank_order<K>(final_survivor, indices_cb);
+                tile_regs_commit();
+                tile_regs_wait();
+                indices.reserve_back(1);
+                pack_untilize_dest<tiles_per_sequence<K>, tiles_per_sequence<K>>(
+                    indices_cb, 1, 0, final_survivor + tiles_per_sequence<K>);
+                indices.push_back(1);
+            }
+            tile_regs_release();
+            if (row_sends) {
+                // Unlike a block of rows, later rows of this core still write: restore the output pack.
+                pack_reconfig_data_format(indices_cb);
+                pack_untilize_dest_init<tiles_per_sequence<K>, tiles_per_sequence<K>>(indices_cb);
+            }
+            if (row_sends || row_receives) {
+                // The raw round trip's unpacker state, which a following row's init does not reset either.
+                settle_next_program(input_cb);
+            }
+        }
+        return;
+    }
 
     uint32_t num_chunks;
     uint32_t tail_elements;

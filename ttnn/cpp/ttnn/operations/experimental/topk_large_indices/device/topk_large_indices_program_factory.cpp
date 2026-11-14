@@ -19,6 +19,10 @@ namespace ttnn::operations::experimental::topk_large_indices::program {
 
 namespace {
 
+// The NoC moves a DRAM read only between addresses equal modulo the DRAM alignment, so the range reader lands the
+// table entry and misaligned chunks at addresses aligned to it.
+constexpr uint32_t range_stage_alignment = 64;
+
 struct RuntimeShapeArgs {
     uint32_t num_rows = 0;
     uint32_t search_len = 0;
@@ -76,6 +80,45 @@ uint32_t rows_for_core(
     return 0;
 }
 
+void set_range_runtime_args(
+    tt::tt_metal::Program& program, TopkLargeIndicesSharedVariables& shared, const Tensor& input, uint32_t num_rows) {
+    const auto assignments = derive_range_row_assignments(shared.core_grid, num_rows, shared.row_split);
+    TT_FATAL(
+        assignments.size() == shared.cores.size(),
+        "topk_large_indices runtime assignment core count {} differs from compiled core count {}",
+        assignments.size(),
+        shared.cores.size());
+    const auto* device = input.device();
+    for (uint32_t i = 0; i < assignments.size(); ++i) {
+        const auto& assignment = assignments[i];
+        TT_FATAL(
+            assignment.core == shared.cores[i],
+            "topk_large_indices runtime assignment core {} differs from compiled core {} at position {}",
+            assignment.core,
+            shared.cores[i],
+            i);
+        const auto partner = assignment.paired
+                                 ? device->worker_core_from_logical_core(assignments[assignment.partner_index].core)
+                                 : CoreCoord{0, 0};
+        tt::tt_metal::SetRuntimeArgs(
+            program,
+            shared.reader_kernel_id,
+            assignment.core,
+            {assignment.first_row,
+             assignment.num_rows,
+             assignment.row_stride,
+             assignment.paired ? 1u : 0u,
+             assignment.second_half ? 1u : 0u});
+        tt::tt_metal::SetRuntimeArgs(program, shared.compute_kernel_id, assignment.core, {assignment.num_rows});
+        tt::tt_metal::SetRuntimeArgs(
+            program,
+            shared.writer_kernel_id,
+            assignment.core,
+            {assignment.num_rows, static_cast<uint32_t>(partner.x), static_cast<uint32_t>(partner.y)});
+    }
+    shared.num_rows = num_rows;
+}
+
 void set_runtime_args(
     tt::tt_metal::Program& program,
     TopkLargeIndicesSharedVariables& shared,
@@ -87,6 +130,13 @@ void set_runtime_args(
     reader_args[topk_common_args::input_row_bytes] = runtime_args.input_row_bytes;
     tt::tt_metal::GetCommonRuntimeArgs(program, shared.compute_kernel_id)[topk_common_args::compute_search_length] =
         runtime_args.search_len;
+    if (shared.row_ranges) {
+        // Each row's bounds come from the table on the device; only the row count shapes the assignment.
+        if (shared.num_rows != runtime_args.num_rows) {
+            set_range_runtime_args(program, shared, input, runtime_args.num_rows);
+        }
+        return;
+    }
     // The row assignment depends on the row count and, through the column split, on the searched chunk count.
     const uint32_t num_chunks = tt::div_up(runtime_args.search_len, shared.llk_k);
     if (shared.num_rows == runtime_args.num_rows && shared.num_chunks == num_chunks) {
@@ -261,6 +311,46 @@ std::vector<CoreRowAssignment> derive_core_row_assignments(
     return assignments;
 }
 
+std::vector<RangeRowAssignment> derive_range_row_assignments(
+    const CoreRangeSet& core_grid, uint32_t num_rows, bool paired) {
+    TT_FATAL(num_rows > 0, "topk_large_indices requires at least one row of work");
+    const auto all_cores = corerange_to_cores(core_grid, std::nullopt, true);
+    std::vector<RangeRowAssignment> assignments;
+    assignments.reserve(all_cores.size());
+    if (paired) {
+        const uint32_t num_pairs = static_cast<uint32_t>(all_cores.size() / 2);
+        TT_FATAL(num_pairs > 0, "topk_large_indices pairs rows over two cores, the grid has {}", all_cores.size());
+        for (uint32_t unit = 0; unit < all_cores.size(); ++unit) {
+            const uint32_t pair = unit / 2;
+            RangeRowAssignment assignment{.core = all_cores[unit], .row_stride = num_pairs};
+            if (pair < num_pairs) {
+                assignment.first_row = pair;
+                assignment.num_rows = pair < num_rows ? (num_rows - pair + num_pairs - 1) / num_pairs : 0;
+                // Halves of one row are adjacent, so the partner is the unit with the low bit flipped.
+                assignment.partner_index = unit ^ 1u;
+                assignment.paired = true;
+                assignment.second_half = (unit & 1u) != 0;
+            }
+            assignments.push_back(assignment);
+        }
+        return assignments;
+    }
+    const auto work_split = tt::tt_metal::split_work_to_cores(core_grid, num_rows, true);
+    const auto& core_group_1 = std::get<2>(work_split);
+    const auto& core_group_2 = std::get<3>(work_split);
+    const auto num_rows_per_core_group_1 = std::get<4>(work_split);
+    const auto num_rows_per_core_group_2 = std::get<5>(work_split);
+    uint32_t first_row = 0;
+    for (const auto& core : all_cores) {
+        const uint32_t rows =
+            rows_for_core(core, core_group_1, core_group_2, num_rows_per_core_group_1, num_rows_per_core_group_2);
+        assignments.push_back(RangeRowAssignment{.core = core, .first_row = first_row, .num_rows = rows});
+        first_row += rows;
+    }
+    TT_FATAL(first_row == num_rows, "topk_large_indices assigned {} rows, expected {}", first_row, num_rows);
+    return assignments;
+}
+
 TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory::create(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
@@ -290,6 +380,9 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     constexpr uint32_t cb_landing = tt::CBIndex::c_4;
     constexpr uint32_t cb_send = tt::CBIndex::c_5;
     constexpr uint32_t cb_acc = tt::CBIndex::c_6;
+    // Row ranges: the reader tells the writer each row's role, and stages reads of starts off the DRAM alignment.
+    constexpr uint32_t cb_row_info = tt::CBIndex::c_7;
+    constexpr uint32_t cb_stage = tt::CBIndex::c_8;
 
     const uint32_t input_chunk_bytes = llk_k * input.element_size();
     const uint32_t input_tile_bytes = tt::constants::TILE_HW * input.element_size();
@@ -326,21 +419,35 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     }
 
     const bool has_meta = tensor_args.has_valid_length_metadata();
-    if (has_meta) {
-        auto meta_cb_config =
-            tt::tt_metal::CircularBufferConfig(64, {{cb_meta, tt::DataFormat::UInt32}}).set_page_size(cb_meta, 64);
+    const bool has_ranges = tensor_args.has_row_ranges();
+    if (has_meta || has_ranges) {
+        // A range program sends one page per row, so the reader can run a row ahead of the compute.
+        const uint32_t meta_pages = has_ranges ? 2 : 1;
+        auto meta_cb_config = tt::tt_metal::CircularBufferConfig(meta_pages * 64, {{cb_meta, tt::DataFormat::UInt32}})
+                                  .set_page_size(cb_meta, 64);
         tt::tt_metal::CreateCircularBuffer(program, all_cores, meta_cb_config);
     }
+    if (has_ranges) {
+        constexpr uint32_t row_info_page_bytes = 16;
+        const auto row_info_cb_config =
+            tt::tt_metal::CircularBufferConfig(4 * row_info_page_bytes, {{cb_row_info, tt::DataFormat::UInt32}})
+                .set_page_size(cb_row_info, row_info_page_bytes);
+        tt::tt_metal::CreateCircularBuffer(program, all_cores, row_info_cb_config);
+        // Alignment slack, the range table entry's landing page, then one chunk read from the DRAM-aligned address
+        // below a misaligned window, so up to one alignment more than the chunk.
+        const uint32_t stage_bytes = 3 * range_stage_alignment + input_chunk_bytes;
+        const auto stage_cb_config =
+            tt::tt_metal::CircularBufferConfig(stage_bytes, {{cb_stage, tt::DataFormat::UInt32}})
+                .set_page_size(cb_stage, stage_bytes);
+        tt::tt_metal::CreateCircularBuffer(program, all_cores, stage_cb_config);
+    }
+    // A range program reduces each row as a one-row call does, so its program classes are those of one row.
+    const uint32_t class_rows = has_ranges ? 1u : flattened_rows_excluding_last_dim(input.logical_shape());
 
     // A row of one chunk cannot be halved, so its program carries no transfer code (multi_chunk_rows and
     // row_split_possible are both in the program hash).
-    const uint32_t row_split = row_split_enabled(
-                                   k,
-                                   flattened_rows_excluding_last_dim(input.logical_shape()),
-                                   input.logical_shape()[-1],
-                                   static_cast<uint32_t>(cores.size()))
-                                   ? 1u
-                                   : 0u;
+    const uint32_t row_split =
+        row_split_enabled(k, class_rows, input.logical_shape()[-1], static_cast<uint32_t>(cores.size())) ? 1u : 0u;
     uint32_t credit_semaphore_id = 0;
     uint32_t data_semaphore_id = 0;
     if (row_split) {
@@ -362,13 +469,15 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     // Keep this block fixed-width so the kernel can use direct compile-argument offsets. The scalar path's
     // placeholders and duplicate input accessor are compiled out.
     reader_compile_args.push_back(has_meta ? 1u : 0u);
-    reader_compile_args.push_back(has_meta ? cb_meta : 0u);
+    reader_compile_args.push_back(has_meta || has_ranges ? cb_meta : 0u);
     reader_compile_args.push_back(has_meta ? operation_attributes.valid_length_offset : 0u);
     interleaved_accessor_args(has_meta ? *tensor_args.valid_length_tensor : input).append_to(reader_compile_args);
     // Real-token-end block: accessor only (placeholder when absent). No presence flag -- metadata mode is
     // one flag now, and the kernel reads presence from the common arg's VALUE (0 = uncapped).
     const bool has_vend = tensor_args.has_valid_end_metadata();
     interleaved_accessor_args(has_vend ? *tensor_args.valid_end_tensor : input).append_to(reader_compile_args);
+    // Row-range table block, appended last for the same reason.
+    interleaved_accessor_args(has_ranges ? *tensor_args.row_range_tensor : input).append_to(reader_compile_args);
 
     // The reader streams the input rows from DRAM, the heavy traffic; the writer emits k indices per row and
     // the row-split survivor hand-off, so it takes whichever NoC the reader leaves free.
@@ -383,15 +492,16 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
             .noc = reader_noc,
             .compile_args = reader_compile_args,
-            .named_compile_args = {{"row_split", row_split}}});
+            .named_compile_args = {
+                {"row_split", row_split},
+                {"row_ranges", has_ranges ? 1u : 0u},
+                {"cb_row_info", cb_row_info},
+                {"cb_stage", cb_stage}}});
 
     const auto body_mode = compute_body_mode(k, input.logical_shape()[-1]);
     const bool rows_are_multi_chunk = multi_chunk_rows(k, input.logical_shape()[-1]);
-    const bool whole_rows_split = split_whole_rows(
-        k,
-        flattened_rows_excluding_last_dim(input.logical_shape()),
-        input.logical_shape()[-1],
-        static_cast<uint32_t>(cores.size()));
+    const bool whole_rows_split =
+        split_whole_rows(k, class_rows, input.logical_shape()[-1], static_cast<uint32_t>(cores.size()));
     // The K' 2048 segmented body holds its unfused accumulator in L1 while a later segment is split across the
     // threads: two sequences of raw 32-bit words, packed out of Dst and unpacked back. Whole rows and
     // block-aligned halves both take it, but only past one segment -- a shorter row never touches the CB.
@@ -407,7 +517,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
 
     std::vector<uint32_t> compute_compile_args = {cb_in, cb_indices, llk_k, static_cast<uint32_t>(body_mode)};
     compute_compile_args.push_back(has_meta ? 1u : 0u);
-    compute_compile_args.push_back(has_meta ? cb_meta : 0u);
+    compute_compile_args.push_back(has_meta || has_ranges ? cb_meta : 0u);
     compute_compile_args.push_back(cb_landing);
     compute_compile_args.push_back(cb_send);
     compute_compile_args.push_back(rows_are_multi_chunk ? 1u : 0u);
@@ -427,7 +537,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .named_compile_args = {
                 {"row_split", row_split},
                 {"split_whole_rows", whole_rows_split ? 1u : 0u},
-                {"long_rows", long_rows(k, input.logical_shape()[-1]) ? 1u : 0u}}});
+                {"long_rows", long_rows(k, input.logical_shape()[-1]) ? 1u : 0u},
+                {"row_ranges", has_ranges ? 1u : 0u}}});
 
     std::vector<uint32_t> writer_compile_args = {
         cb_indices,
@@ -452,7 +563,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
             .noc = writer_noc,
             .compile_args = writer_compile_args,
-            .named_compile_args = {{"row_split", row_split}}});
+            .named_compile_args = {
+                {"row_split", row_split}, {"row_ranges", has_ranges ? 1u : 0u}, {"cb_row_info", cb_row_info}}});
 
     TopkLargeIndicesSharedVariables shared{
         .reader_kernel_id = reader_kernel,
@@ -463,13 +575,15 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         .input_shape = input.logical_shape(),
         .valid_length = operation_attributes.valid_length,
         .llk_k = llk_k,
-        .row_split = row_split != 0};
+        .row_split = row_split != 0,
+        .row_ranges = has_ranges};
     const uint32_t meta_addr =
         tensor_args.has_valid_length_metadata() ? tensor_args.valid_length_tensor->buffer()->address() : 0u;
     const uint32_t valid_end_addr =
         tensor_args.has_valid_end_metadata() ? tensor_args.valid_end_tensor->buffer()->address() : 0u;
+    const uint32_t row_range_addr = has_ranges ? tensor_args.row_range_tensor->buffer()->address() : 0u;
     tt::tt_metal::SetCommonRuntimeArgs(
-        program, reader_kernel, {input.buffer()->address(), meta_addr, 0, 0, valid_end_addr});
+        program, reader_kernel, {input.buffer()->address(), meta_addr, 0, 0, valid_end_addr, row_range_addr});
     tt::tt_metal::SetCommonRuntimeArgs(program, compute_kernel, {0});
     tt::tt_metal::SetCommonRuntimeArgs(program, writer_kernel, {indices.buffer()->address()});
     set_runtime_args(program, shared, input, operation_attributes.valid_length);
@@ -498,6 +612,9 @@ void TopkLargeIndicesProgramFactory::override_runtime_arguments(
     // between dispatches, and a stale address here would silently clamp the search to garbage.
     reader_args[topk_common_args::valid_end_address] =
         tensor_args.has_valid_end_metadata() ? tensor_args.valid_end_tensor->buffer()->address() : 0u;
+    // The table is read at each dispatch: a replay sees its current contents, and a moved buffer its new address.
+    reader_args[topk_common_args::row_range_address] =
+        tensor_args.has_row_ranges() ? tensor_args.row_range_tensor->buffer()->address() : 0u;
     writer_args[topk_common_args::output_address] = tensor_return_value.buffer()->address();
 
     // The cache key fixes k, dtype, grid and compute body mode. Shape and valid_length

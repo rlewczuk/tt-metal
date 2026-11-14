@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "topk_large_indices_metadata.hpp"
 #include "topk_large_indices_runtime_args.hpp"
 #include "api/core_local_mem.h"
 #include "api/dataflow/circular_buffer.h"
@@ -110,14 +111,17 @@ void kernel_main() {
     const uint32_t start_row = get_arg_val<uint32_t>(topk_core_args::writer_start_row);
     const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::writer_num_rows);
     constexpr bool row_split = get_named_compile_time_arg_val("row_split") != 0;
-    const bool has_split = row_split && get_arg_val<uint32_t>(topk_core_args::writer_has_split) != 0;
-    const bool second_half = row_split && get_arg_val<uint32_t>(topk_core_args::writer_second_half) != 0;
+    // A range program has its own per-core args (topk_range_core_args) and reads none of the block ones.
+    constexpr bool row_ranges = get_named_compile_time_arg_val("row_ranges") != 0;
+    constexpr bool block_split = row_split && !row_ranges;
+    const bool has_split = block_split && get_arg_val<uint32_t>(topk_core_args::writer_has_split) != 0;
+    const bool second_half = block_split && get_arg_val<uint32_t>(topk_core_args::writer_second_half) != 0;
     // The second half ships its survivor to the first, which merges it and writes the row.
     const bool receives_survivor = has_split && !second_half;
     const bool sends_survivor = has_split && second_half;
-    const uint32_t partner_noc_x = row_split ? get_arg_val<uint32_t>(topk_core_args::writer_partner_noc_x) : 0;
-    const uint32_t partner_noc_y = row_split ? get_arg_val<uint32_t>(topk_core_args::writer_partner_noc_y) : 0;
-    const uint32_t split_row = row_split ? get_arg_val<uint32_t>(topk_core_args::writer_split_row) : 0;
+    const uint32_t partner_noc_x = block_split ? get_arg_val<uint32_t>(topk_core_args::writer_partner_noc_x) : 0;
+    const uint32_t partner_noc_y = block_split ? get_arg_val<uint32_t>(topk_core_args::writer_partner_noc_y) : 0;
+    const uint32_t split_row = block_split ? get_arg_val<uint32_t>(topk_core_args::writer_split_row) : 0;
 
     constexpr uint32_t cb_indices = get_compile_time_arg_val(0);
     constexpr uint32_t cb_indices_scratch = get_compile_time_arg_val(1);
@@ -146,6 +150,62 @@ void kernel_main() {
     // The landing CB is one survivor slot cycled whole, so its base is the same address on every core -- every CB
     // here is created over the whole grid, so the allocator gives each core the same layout.
     const uint32_t landing_base = row_split ? landing_cb.get_write_ptr() : 0;
+
+    if constexpr (row_ranges) {
+        // Each row's role comes from the reader, which derived it from the row's range. Both cores of a pair see the
+        // same rows in the same order, so the n-th exchange of one meets the n-th of the other: the semaphores
+        // count exchanges rather than flip.
+        const uint32_t range_rows = get_arg_val<uint32_t>(topk_range_core_args::writer_num_rows);
+        const uint32_t range_partner_x = get_arg_val<uint32_t>(topk_range_core_args::writer_partner_noc_x);
+        const uint32_t range_partner_y = get_arg_val<uint32_t>(topk_range_core_args::writer_partner_noc_y);
+        CircularBuffer row_info_cb(get_named_compile_time_arg_val("cb_row_info"));
+        uint32_t exchanges = 0;
+        for (uint32_t local_row = 0; local_row < range_rows; ++local_row) {
+            row_info_cb.wait_front(1);
+            // The page is reused every few rows; with the L1 data cache enabled a cached line would be stale.
+            invalidate_l1_cache();
+            CoreLocalMem<volatile TopkRangeRowInfo> info(row_info_cb.get_read_ptr());
+            const auto mode = static_cast<TopkRangeRowMode>(info->mode);
+            const uint32_t row = info->row;
+            row_info_cb.pop_front(1);
+            if (mode == TopkRangeRowMode::Skip) {
+                continue;
+            }
+            if constexpr (row_split) {
+                if (mode == TopkRangeRowMode::Receive) {
+                    ++exchanges;
+                    // The slot is free once the compute has consumed the last survivor: tell the partner to write.
+                    landing_cb.reserve_back(survivor_tiles);
+                    credit_sem.up(noc, range_partner_x, range_partner_y, 1);
+                    // The partner raises data_sem only after its write is drained, so the slot is complete here.
+                    data_sem.wait_min(exchanges);
+                    landing_cb.push_back(survivor_tiles);
+                } else if (mode == TopkRangeRowMode::Send) {
+                    ++exchanges;
+                    credit_sem.wait_min(exchanges);
+                    send_cb.wait_front(survivor_tiles);
+                    noc.async_write(
+                        send_cb,
+                        UnicastEndpoint{},
+                        survivor_bytes,
+                        {.offset_bytes = 0},
+                        {.noc_x = range_partner_x, .noc_y = range_partner_y, .addr = landing_base});
+                    noc.async_write_barrier();
+                    send_cb.pop_front(survivor_tiles);
+                    data_sem.up(noc, range_partner_x, range_partner_y, 1);
+                    noc.async_atomic_barrier();
+                    continue;
+                }
+            }
+            write_row_indices<source_slices_per_row, output_slices_per_row, indices_slice_bytes>(
+                indices_cb, indices_scratch_cb, noc, indices, row, indices_page_bytes);
+        }
+        noc.async_write_barrier();
+        if constexpr (row_split) {
+            noc.async_atomic_barrier();
+        }
+        return;
+    }
 
     const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
     for (uint32_t local_row = 0; local_row < num_rows; ++local_row) {

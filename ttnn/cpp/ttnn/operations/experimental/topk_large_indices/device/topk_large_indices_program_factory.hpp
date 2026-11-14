@@ -34,6 +34,25 @@ struct CoreRowAssignment {
 std::vector<CoreRowAssignment> derive_core_row_assignments(
     const CoreRangeSet& core_grid, uint32_t num_rows, uint32_t num_chunks, bool row_split);
 
+// One core's rows in a row-range program: num_rows rows from first_row, row_stride apart. With paired, the core is
+// one of a pair (partner_index) that takes each of its rows together; second_half says which half it reduces when
+// the kernels halve a row.
+struct RangeRowAssignment {
+    CoreCoord core;
+    uint32_t first_row{};
+    uint32_t num_rows{};
+    uint32_t row_stride{1};
+    uint32_t partner_index{};
+    bool paired{};
+    bool second_half{};
+};
+
+// Pairs (when paired) deal the rows round-robin: pair p of P = cores / 2 takes rows p, p + P, ...; otherwise the
+// rows are dealt in blocks as split_work_to_cores does. Either way a row is reduced exactly as a one-row call on
+// the same grid reduces it, whatever the row count.
+std::vector<RangeRowAssignment> derive_range_row_assignments(
+    const CoreRangeSet& core_grid, uint32_t num_rows, bool paired);
+
 struct TopkLargeIndicesSharedVariables {
     tt::tt_metal::KernelHandle reader_kernel_id{};
     tt::tt_metal::KernelHandle compute_kernel_id{};
@@ -44,6 +63,7 @@ struct TopkLargeIndicesSharedVariables {
     std::optional<uint32_t> valid_length;
     uint32_t llk_k = 0;
     bool row_split = false;
+    bool row_ranges = false;
     uint32_t num_rows = 0;
     uint32_t num_chunks = 0;
 };

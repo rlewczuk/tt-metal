@@ -13,7 +13,9 @@ enum Reader {
     metadata_address = 1,
     search_length = 2,
     input_row_bytes = 3,
-    valid_end_address = 4
+    valid_end_address = 4,
+    // DRAM address of the [R, 2] row-range table (0 without one), refreshed on every dispatch.
+    row_range_address = 5
 };
 enum Compute { compute_search_length = 0 };
 enum Writer { output_address = 0 };
@@ -49,3 +51,23 @@ enum Writer {
     writer_split_row = 6,
 };
 }  // namespace topk_core_args
+
+// Per-core args of a row-range program. Every row is reduced as a one-row call reduces it, so a core's rows are
+// not a block: rows first_row, first_row + row_stride, ... With paired, the core is one half of a core pair that
+// takes each of its rows, halved when the row has two chunks or more, else whole on the first core.
+namespace topk_range_core_args {
+enum Reader {
+    reader_first_row = 0,
+    reader_num_rows = 1,
+    reader_row_stride = 2,
+    reader_paired = 3,
+    reader_second_half = 4,
+};
+enum Compute { compute_num_rows = 0 };
+enum Writer {
+    writer_num_rows = 0,
+    // Virtual (translated) worker NoC coordinates of the other core of the pair.
+    writer_partner_noc_x = 1,
+    writer_partner_noc_y = 2,
+};
+}  // namespace topk_range_core_args
