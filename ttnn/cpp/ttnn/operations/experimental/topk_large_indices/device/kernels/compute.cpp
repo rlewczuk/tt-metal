@@ -550,6 +550,8 @@ void kernel_main() {
     constexpr uint32_t send_cb = get_compile_time_arg_val(7);
     constexpr uint32_t acc_cb = get_compile_time_arg_val(9);
     constexpr bool has_acc_cb = get_compile_time_arg_val(10) != 0;
+    // Outside the range branch below: kernel_main is no template, so a static_assert there holds for every program.
+    static_assert(!row_ranges || (!split_whole_rows && !has_acc_cb), "a range program carries no MATH/PACK split body");
 
     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
     static_assert(
@@ -566,7 +568,6 @@ void kernel_main() {
     if constexpr (row_ranges) {
         // Every row is reduced as a one-row call reduces it: whole on one thread, or one half of it on a core
         // pair, with the bounds and the role the reader derived from the row's own range.
-        static_assert(!split_whole_rows && !has_acc_cb, "a range program carries no MATH/PACK split body");
         constexpr uint32_t first_chunk_word = offsetof(TopkRangeRowBounds, first_chunk) / sizeof(uint32_t);
         constexpr uint32_t num_chunks_word = offsetof(TopkRangeRowBounds, num_chunks) / sizeof(uint32_t);
         constexpr uint32_t tail_word = offsetof(TopkRangeRowBounds, tail_elements) / sizeof(uint32_t);
