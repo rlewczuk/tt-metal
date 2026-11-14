@@ -815,6 +815,213 @@ def test_topk_large_indices_metadata_trace_replay(device):
                 ttnn.release_trace(device, trace_id)
 
 
+# row_range_tensor: per row a [start, length) window read on the device, absolute ids out. The width is past 2^17
+# plus the starts; it is the Classic body at k = 512 (272 chunks) and long segmented rows at k = 2,048 (68 chunks).
+ROW_RANGE_WIDTH = 139_264
+ROW_RANGE_SENTINEL = 0xFFFFFFFF
+_ROW_RANGE_REFERENCES = {}
+
+
+def _row_range_cases(k: int, width: int = ROW_RANGE_WIDTH) -> list[tuple[int, int]]:
+    """32 (start, length) pairs: lengths at the chunk and 32-chunk edges, 0, < k and past 2^17; distinct starts,
+    multiples of 8, three in four of them not multiples of 32 (the reader's staged path). The last two rows are
+    clamped by the device: one runs past the row's end, one starts past it."""
+    lengths = [0, 1, k - 1, k, k + 1, 2 * k - 1, 2 * k, 2 * k + 1, 3 * k + 5, 32 * k - 1, 32 * k, 32 * k + 1]
+    lengths += [40_000, 131_073, 100, 777, 4_096, 12_345, 2_500, 16_000, 33 * k, 31 * k + 3, 600, 50_000]
+    lengths += [7 * k, 9_999, 65_000, 1_000, 300, 20_000]
+    cases = []
+    for row, length in enumerate(lengths):
+        slots = (width - length - 24) // 32 + 1
+        cases.append((32 * ((row * 104_729) % slots) + 8 * (row % 4), length))
+    cases += [(width - 1_000, 5_000), (width + 64, 100)]
+    assert len({start for start, _ in cases}) == len(cases)
+    return cases
+
+
+def _clamped_length(start: int, length: int, width: int) -> int:
+    return min(length, width - min(start, width))
+
+
+def _row_range_values(num_rows: int, width: int, seed: int) -> torch.Tensor:
+    """64 levels, so ties are everywhere: the reduction structure decides every pick."""
+    generator = torch.Generator().manual_seed(seed)
+    levels = torch.randint(0, 64, (num_rows, width), generator=generator)
+    return (levels.float() / 8 - 4).to(torch.bfloat16)
+
+
+def _with_inf_outside(values: torch.Tensor, ranges: list[tuple[int, int]]) -> torch.Tensor:
+    """+inf outside each row's range, so a column read by mistake shows up as a winner."""
+    width = values.shape[-1]
+    out = torch.full_like(values, float("inf"))
+    for row, (start, length) in enumerate(ranges):
+        clamped = _clamped_length(start, length, width)
+        out[row, start : start + clamped] = values[row, start : start + clamped]
+    return out
+
+
+def _make_row_ranges(device, ranges, *, on_device: bool = True, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT):
+    tensor = torch.tensor(ranges, dtype=torch.int64).reshape(len(ranges), -1)
+    kwargs = dict(dtype=dtype, layout=layout)
+    if on_device:
+        kwargs.update(device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return ttnn.from_torch(tensor, **kwargs)
+
+
+def _row_reference(device, row_values: torch.Tensor, start: int, length: int, k: int) -> torch.Tensor:
+    """The bitwise rule: start + the ids of a one-row scalar call on the same width with the row's values at
+    [0, L), L = the clamped length; k sentinels for L = 0."""
+    width = row_values.shape[-1]
+    clamped = _clamped_length(start, length, width)
+    if clamped == 0:
+        return torch.full((k,), ROW_RANGE_SENTINEL, dtype=torch.int64)
+    single = torch.full((1, width), float("inf"), dtype=torch.bfloat16)
+    single[0, :clamped] = row_values[start : start + clamped]
+    out = ttnn.experimental.topk_large_indices(_to_device(single, device), k=k, valid_length=clamped)
+    ids = ttnn.to_torch(out, dtype=torch.uint32).to(torch.int64).reshape(k) & 0xFFFFFFFF
+    return torch.where(ids == ROW_RANGE_SENTINEL, ids, ids + start)
+
+
+def _row_range_references(device, k: int):
+    """The 32 rows and their one-row references, built once per module for each k."""
+    if k not in _ROW_RANGE_REFERENCES:
+        ranges = _row_range_cases(k)
+        values = _with_inf_outside(_row_range_values(len(ranges), ROW_RANGE_WIDTH, seed=k), ranges)
+        refs = [_row_reference(device, values[row], *ranges[row], k) for row in range(len(ranges))]
+        _ROW_RANGE_REFERENCES[k] = (values, ranges, torch.stack(refs))
+    return _ROW_RANGE_REFERENCES[k]
+
+
+def _topk_with_row_ranges(device, values: torch.Tensor, ranges, k: int) -> torch.Tensor:
+    out = ttnn.experimental.topk_large_indices(
+        _to_device(values, device), k=k, row_range_tensor=_make_row_ranges(device, ranges)
+    )
+    assert list(out.shape) == [values.shape[0], k]
+    return ttnn.to_torch(out, dtype=torch.uint32).to(torch.int64).reshape(values.shape[0], k) & 0xFFFFFFFF
+
+
+def _assert_rows_equal(actual: torch.Tensor, expected: torch.Tensor, ranges, label: str) -> None:
+    bad = [row for row in range(expected.shape[0]) if not torch.equal(actual[row], expected[row])]
+    if bad:
+        detail = [
+            f"row {row} range {ranges[row]}: {int((actual[row] != expected[row]).sum())} ids differ, "
+            f"first at {int((actual[row] != expected[row]).nonzero()[0])}"
+            for row in bad[:8]
+        ]
+        raise AssertionError(f"{label}: {len(bad)} of {expected.shape[0]} rows differ\n" + "\n".join(detail))
+
+
+@pytest.mark.parametrize("num_rows", [1, 32, 128], ids=lambda v: f"R{v}")
+@pytest.mark.parametrize("k", [512, 2048])
+def test_topk_large_indices_row_range_bitwise(device, k, num_rows):
+    """Each row equals its Session alone: start + a one-row scalar call over its own columns, bit for bit, ties
+    included, whatever the other rows hold and however many there are. R = 1 runs every row on its own; R = 128
+    is past the grid, so a row lands on other cores, in whole and in halved rounds."""
+    values, ranges, refs = _row_range_references(device, k)
+    if num_rows == 1:
+        actual = torch.cat(
+            [_topk_with_row_ranges(device, values[row : row + 1], [ranges[row]], k) for row in range(32)]
+        )
+        _assert_rows_equal(actual, refs, ranges, f"k={k} R=1")
+        return
+    order = [((slot % 32) + 7 * (slot // 32)) % 32 for slot in range(num_rows)]
+    actual = _topk_with_row_ranges(device, values[order], [ranges[row] for row in order], k)
+    _assert_rows_equal(actual, refs[order], [ranges[row] for row in order], f"k={k} R={num_rows}")
+
+
+@pytest.mark.parametrize("k", [512, 2048])
+def test_topk_large_indices_row_range_trace_replay(device, k):
+    """New ranges written into the captured table are read at each replay: no recompile, no stale value."""
+    device.enable_program_cache()
+    values, ranges, _ = _row_range_references(device, k)
+    range_sets = {
+        "shifted": [(start + 8, length) for start, length in ranges],
+        "empty": [(start, 0) for start, _ in ranges],
+        "swapped": ranges[::-1],
+        "original": ranges,
+    }
+    tt_input = _to_device(values, device)
+    eager = {}
+    for name, rows in range_sets.items():
+        out = ttnn.experimental.topk_large_indices(tt_input, k=k, row_range_tensor=_make_row_ranges(device, rows))
+        eager[name] = ttnn.to_torch(out, dtype=torch.uint32).to(torch.int64) & 0xFFFFFFFF
+    assert torch.all(eager["empty"] == ROW_RANGE_SENTINEL)
+    for name in ("shifted", "swapped"):
+        assert not torch.equal(eager[name], eager["original"]), f"range set {name} does not change the output"
+
+    table = _make_row_ranges(device, ranges)
+    host_tables = {name: _make_row_ranges(device, rows, on_device=False) for name, rows in range_sets.items()}
+    ttnn.experimental.topk_large_indices(tt_input, k=k, row_range_tensor=table)
+    ttnn.synchronize_device(device)
+    entries = device.num_program_cache_entries()
+
+    trace_id = None
+    trace_capture_ended = False
+    try:
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        traced_output = ttnn.experimental.topk_large_indices(tt_input, k=k, row_range_tensor=table)
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+        trace_capture_ended = True
+        ttnn.synchronize_device(device)
+        for name in range_sets:
+            ttnn.copy_host_to_device_tensor(host_tables[name], table)
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            actual = ttnn.to_torch(traced_output, dtype=torch.uint32).to(torch.int64) & 0xFFFFFFFF
+            if not torch.equal(actual, eager[name]):
+                matches = [other for other in range_sets if torch.equal(actual, eager[other])]
+                raise AssertionError(
+                    f"replay with range set {name} does not match its eager call; it matches {matches or 'none'}"
+                )
+    finally:
+        if trace_id is not None:
+            try:
+                if not trace_capture_ended:
+                    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+            finally:
+                ttnn.release_trace(device, trace_id)
+    assert device.num_program_cache_entries() == entries
+
+
+@pytest.mark.parametrize(
+    "case,message",
+    [
+        ("dtype", "row_range_tensor must be UINT32"),
+        ("layout", "row_range_tensor must be ROW_MAJOR"),
+        ("three_columns", r"row_range_tensor must have shape \[R, 2\]"),
+        ("rows_short", r"row_range_tensor must have shape \[R, 2\]"),
+        ("l1", "row_range_tensor must be in DRAM"),
+        ("valid_length", "row_range_tensor excludes"),
+        ("valid_length_tensor", "row_range_tensor excludes"),
+        ("valid_length_offset", "row_range_tensor excludes"),
+        ("valid_end_tensor", "row_range_tensor excludes"),
+    ],
+)
+def test_topk_large_indices_row_range_rejects(device, expect_error, case, message):
+    num_rows, n, k = 4, 2048, 512
+    tt_input = _to_device(_make_bf16_exact_input(num_rows, n), device)
+    ranges = [(8 * row, 1024) for row in range(num_rows)]
+    kwargs = {"row_range_tensor": _make_row_ranges(device, ranges)}
+    if case == "dtype":
+        kwargs["row_range_tensor"] = _make_row_ranges(device, ranges, dtype=ttnn.int32)
+    elif case == "layout":
+        kwargs["row_range_tensor"] = _make_row_ranges(device, ranges, layout=ttnn.TILE_LAYOUT)
+    elif case == "three_columns":
+        kwargs["row_range_tensor"] = _make_row_ranges(device, [(start, length, 0) for start, length in ranges])
+    elif case == "rows_short":
+        kwargs["row_range_tensor"] = _make_row_ranges(device, ranges[:-1])
+    elif case == "l1":
+        kwargs["row_range_tensor"] = ttnn.to_memory_config(kwargs["row_range_tensor"], ttnn.L1_MEMORY_CONFIG)
+    elif case == "valid_length":
+        kwargs["valid_length"] = 1024
+    elif case == "valid_length_tensor":
+        kwargs["valid_length_tensor"] = _make_valid_length_metadata(device, 1024)
+    elif case == "valid_length_offset":
+        kwargs["valid_length_offset"] = 128
+    elif case == "valid_end_tensor":
+        kwargs["valid_end_tensor"] = _make_valid_length_metadata(device, 1024)
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.topk_large_indices(tt_input, k=k, **kwargs)
+
+
 def test_topk_large_indices_metadata_rejects_l1(device, expect_error):
     torch_input = _make_bf16_exact_input(1, 2048)
     tt_input = _to_device(torch_input, device)
