@@ -74,3 +74,63 @@ inline constexpr uint32_t topk_metadata_tail_elements_word =
     offsetof(TopkMetadataBounds, tail_elements) / sizeof(uint32_t);
 
 static_assert(sizeof(TopkMetadataBounds) == 2 * sizeof(uint32_t));
+
+// What a core does with one row of a row-range program. A row of two chunks or more is halved over the core pair
+// exactly as a one-row call halves it; a shorter row is whole on the pair's first core, and the second skips it.
+enum class TopkRangeRowMode : uint32_t {
+    Whole = 0,
+    Receive = 1,  // the first half: merges the partner's survivor and writes the row
+    Send = 2,     // the second half: ships its survivor to the partner
+    Skip = 3,
+};
+
+// The reader-to-compute mailbox page of a range row, and the reader-to-writer row-info page.
+struct TopkRangeRowBounds {
+    uint32_t first_chunk;
+    uint32_t num_chunks;
+    uint32_t tail_elements;
+    uint32_t mode;
+    uint32_t start;
+};
+struct TopkRangeRowInfo {
+    uint32_t mode;
+    uint32_t row;
+};
+
+// The device clamps a range to the row; it cannot throw. A start off the 8-element granularity reads nothing.
+constexpr uint32_t topk_range_length(uint32_t start, uint32_t length, uint32_t width) {
+    const uint32_t clamped_start = start < width ? start : width;
+    const uint32_t room = width - clamped_start;
+    const uint32_t clamped = length < room ? length : room;
+    return start % 8 == 0 ? clamped : 0;
+}
+
+// The row's bounds and this core's part of it. Both cores of a pair derive the mode from the same table entry here,
+// so their exchanges always match. A row of length 0 is reduced as one all -inf chunk: k sentinels.
+constexpr TopkRangeRowBounds topk_range_row_bounds(
+    uint32_t start, uint32_t length, uint32_t chunk_elements, bool paired, bool second_half) {
+    if (length == 0) {
+        return {
+            0,
+            1,
+            chunk_elements,
+            static_cast<uint32_t>(second_half ? TopkRangeRowMode::Skip : TopkRangeRowMode::Whole),
+            start};
+    }
+    const TopkMetadataBounds row = calculate_topk_bounds(length, chunk_elements);
+    if (paired && row.num_chunks >= 2) {
+        const TopkSegmentBounds half = half_bounds(row, chunk_elements, second_half);
+        return {
+            half.first_chunk,
+            half.num_chunks,
+            half.tail_elements,
+            static_cast<uint32_t>(second_half ? TopkRangeRowMode::Send : TopkRangeRowMode::Receive),
+            start};
+    }
+    return {
+        0,
+        row.num_chunks,
+        row.tail_elements,
+        static_cast<uint32_t>(paired && second_half ? TopkRangeRowMode::Skip : TopkRangeRowMode::Whole),
+        start};
+}

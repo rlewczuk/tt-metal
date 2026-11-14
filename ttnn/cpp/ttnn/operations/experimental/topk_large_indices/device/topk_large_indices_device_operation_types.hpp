@@ -58,6 +58,11 @@ struct tensor_args_t {
     // looser score with a tighter top-k drops real keys, the reverse ranks a stale tail.
     std::optional<Tensor> valid_end_tensor{std::nullopt};
     bool has_valid_end_metadata() const { return valid_end_tensor.has_value(); }
+    // Optional [R, 2] UINT32 row-major DRAM tensor, R = the input's flattened row count: row r searches only the
+    // columns [start_r, start_r + length_r) (clamped by the device to the row) and returns absolute column ids.
+    // Read on the device at each dispatch, so a replay picks up new ranges. Excludes the other length controls.
+    std::optional<Tensor> row_range_tensor{std::nullopt};
+    bool has_row_ranges() const { return row_range_tensor.has_value(); }
 };
 
 using tensor_return_value_t = Tensor;
