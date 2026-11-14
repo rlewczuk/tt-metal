@@ -32,6 +32,14 @@ void validate_static_args(const operation_attributes_t& attrs, const tensor_args
     TT_FATAL(input.layout() == Layout::ROW_MAJOR, "topk_large_indices input must be ROW_MAJOR");
     TT_FATAL(input.dtype() == DataType::BFLOAT16, "topk_large_indices input must be BFLOAT16");
     TT_FATAL(!input.is_sharded(), "topk_large_indices input must use interleaved memory");
+    if (tensor_args.has_row_ranges()) {
+        // Range programs reduce every row as a one-row call does; that call splits a whole row across MATH and
+        // PACK only on a one-core grid, a body the range path does not carry.
+        TT_FATAL(
+            !program::split_whole_rows(
+                attrs.k, 1, input.logical_shape()[-1], attrs.resolved_worker_core_grid.num_cores()),
+            "topk_large_indices row_range_tensor needs a grid of at least two cores for rows of several chunks");
+    }
 }
 
 void validate_runtime_args(const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
@@ -78,6 +86,36 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
         input_row_bytes <= std::numeric_limits<uint32_t>::max(),
         "topk_large_indices input row size must fit in uint32_t bytes; got {} bytes",
         input_row_bytes);
+
+    if (tensor_args.has_row_ranges()) {
+        // One window per row, read on the device; a scalar or tensor length beside it would be a second bound.
+        TT_FATAL(
+            !attrs.valid_length.has_value() && !tensor_args.has_valid_length_metadata() &&
+                attrs.valid_length_offset == 0 && !tensor_args.has_valid_end_metadata(),
+            "topk_large_indices row_range_tensor excludes valid_length, valid_length_tensor, valid_length_offset and "
+            "valid_end_tensor");
+        const auto& r = *tensor_args.row_range_tensor;
+        TT_FATAL(
+            r.storage_type() == StorageType::DEVICE && r.is_allocated(),
+            "topk_large_indices row_range_tensor must be allocated on device");
+        TT_FATAL(
+            r.device() == input.device(),
+            "topk_large_indices row_range_tensor must be on the same device as the input");
+        TT_FATAL(r.dtype() == DataType::UINT32, "topk_large_indices row_range_tensor must be UINT32");
+        TT_FATAL(r.layout() == Layout::ROW_MAJOR, "topk_large_indices row_range_tensor must be ROW_MAJOR");
+        TT_FATAL(
+            r.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+            "topk_large_indices row_range_tensor must be interleaved (the reader reads row r's page)");
+        TT_FATAL(
+            r.memory_config().buffer_type() == BufferType::DRAM, "topk_large_indices row_range_tensor must be in DRAM");
+        const auto& range_shape = r.logical_shape();
+        TT_FATAL(
+            range_shape.rank() >= 1 && range_shape[-1] == 2 &&
+                flattened_rows_excluding_last_dim(range_shape) == num_rows,
+            "topk_large_indices row_range_tensor must have shape [R, 2] with R = the input's {} rows; got {}",
+            num_rows,
+            range_shape);
+    }
 
     // Optional bounded search width: top-k scans only the first valid_length columns of each row (the rest
     // of the physically-wider row is ignored, not read).  A short valid prefix is legal: inactive lanes
@@ -172,7 +210,9 @@ void TopkLargeIndicesDeviceOperation::validate_on_program_cache_miss(
 ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input_tensor;
-    const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
+    // A range program reduces each row as a one-row call does, so its classes are those of one row.
+    const uint32_t num_rows =
+        tensor_args.has_row_ranges() ? 1u : flattened_rows_excluding_last_dim(input.logical_shape());
     const uint32_t input_last_dim = input.logical_shape()[-1];
     const uint32_t num_cores = attrs.resolved_worker_core_grid.num_cores();
     return tt::tt_metal::operation::hash_operation<TopkLargeIndicesDeviceOperation>(
@@ -185,6 +225,8 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
         // absent), so presence still changes the binary. The VALUE stays dynamic -- and so now does the
         // bound's on/off, read from the common arg -- so one captured program serves partial and full chunks.
         tensor_args.has_valid_end_metadata(),
+        // Presence only: the ranges are read on the device, so new values never recompile.
+        tensor_args.has_row_ranges(),
         attrs.valid_length_offset,
         attrs.k,
         attrs.resolved_worker_core_grid,
@@ -233,7 +275,8 @@ TopkLargeIndicesDeviceOperation::invoke(
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
     const std::optional<CoreRangeSet>& sub_core_grid,
     const std::optional<Tensor>& valid_end_tensor,
-    std::optional<tt::tt_metal::NOC> dram_read_noc) {
+    std::optional<tt::tt_metal::NOC> dram_read_noc,
+    const std::optional<Tensor>& row_range_tensor) {
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "topk_large_indices input must be on device");
     auto* device = input_tensor.device();
     TT_FATAL(device != nullptr, "topk_large_indices input must have a device");
@@ -275,7 +318,8 @@ TopkLargeIndicesDeviceOperation::invoke(
         tensor_args_t{
             .input_tensor = input_tensor,
             .valid_length_tensor = valid_length_tensor,
-            .valid_end_tensor = valid_end_tensor}};
+            .valid_end_tensor = valid_end_tensor,
+            .row_range_tensor = row_range_tensor}};
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices
@@ -291,7 +335,8 @@ Tensor topk_large_indices(
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
     const std::optional<CoreRangeSet>& sub_core_grid,
     const std::optional<Tensor>& valid_end_tensor,
-    std::optional<tt::tt_metal::NOC> dram_read_noc) {
+    std::optional<tt::tt_metal::NOC> dram_read_noc,
+    const std::optional<Tensor>& row_range_tensor) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation::invoke(
             input_tensor,
@@ -302,10 +347,46 @@ Tensor topk_large_indices(
             subdevice_id,
             sub_core_grid,
             valid_end_tensor,
-            dram_read_noc);
+            dram_read_noc,
+            row_range_tensor);
     return ttnn::device_operation::launch<
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation>(
         operation_attributes, tensor_args);
+}
+
+// The signature before row_range_tensor, for binaries built against it (ABI only; drop on upstream submission).
+// Declared here alone, so callers of the header see one signature.
+Tensor topk_large_indices(
+    const Tensor& input_tensor,
+    uint32_t k,
+    std::optional<uint32_t> valid_length,
+    const std::optional<Tensor>& valid_length_tensor,
+    uint32_t valid_length_offset,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
+    const std::optional<CoreRangeSet>& sub_core_grid,
+    const std::optional<Tensor>& valid_end_tensor,
+    std::optional<tt::tt_metal::NOC> dram_read_noc);
+Tensor topk_large_indices(
+    const Tensor& input_tensor,
+    uint32_t k,
+    std::optional<uint32_t> valid_length,
+    const std::optional<Tensor>& valid_length_tensor,
+    uint32_t valid_length_offset,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
+    const std::optional<CoreRangeSet>& sub_core_grid,
+    const std::optional<Tensor>& valid_end_tensor,
+    std::optional<tt::tt_metal::NOC> dram_read_noc) {
+    return topk_large_indices(
+        input_tensor,
+        k,
+        valid_length,
+        valid_length_tensor,
+        valid_length_offset,
+        subdevice_id,
+        sub_core_grid,
+        valid_end_tensor,
+        dram_read_noc,
+        std::nullopt);
 }
 
 }  // namespace ttnn::experimental

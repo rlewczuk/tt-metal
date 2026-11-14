@@ -76,6 +76,13 @@ void bind_topk_large_indices(nb::module_& mod) {
                 ring_indexer_score_dsa's valid_end_tensor -- a looser score with a tighter top-k drops real
                 keys, the reverse ranks a stale tail.
             dram_read_noc: optional ``ttnn.NOC`` for the reader's DRAM reads (default: arch preferred).
+            row_range_tensor: optional ``[R, 2]`` UINT32 row-major DRAM tensor, R = the flattened row count; row r
+                holds (start, length) and searches only columns [start, start + length), clamped by the device to
+                the row, returning absolute column ids (lanes past the range are 0xFFFFFFFF; length 0 gives k of
+                them). start must be a multiple of 8. Read on-device at each dispatch, so a trace replay uses the
+                tensor's current contents. Each row's ids equal start + those of a one-row call holding its values
+                at [0, length) with valid_length = length. Excludes valid_length, valid_length_tensor,
+                valid_length_offset and valid_end_tensor.
         )doc",
         &ttnn::experimental::topk_large_indices,
         nb::arg("input_tensor"),
@@ -87,7 +94,8 @@ void bind_topk_large_indices(nb::module_& mod) {
         nb::arg("subdevice_id") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("valid_end_tensor") = nb::none(),
-        nb::arg("dram_read_noc") = nb::none());
+        nb::arg("dram_read_noc") = nb::none(),
+        nb::arg("row_range_tensor") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::detail

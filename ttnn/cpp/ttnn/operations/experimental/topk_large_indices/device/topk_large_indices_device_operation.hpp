@@ -45,7 +45,9 @@ struct TopkLargeIndicesDeviceOperation {
         const std::optional<Tensor>& valid_end_tensor = std::nullopt,
         // NoC the reader streams the input from DRAM on (the writer takes the other). nullopt = the arch's
         // preferred DRAM-read NoC.
-        std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt);
+        std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
+        // Per-row [start, length) ranges, [R, 2] UINT32 in DRAM; excludes the other length controls.
+        const std::optional<Tensor>& row_range_tensor = std::nullopt);
 };
 
 }  // namespace ttnn::operations::experimental::topk_large_indices
@@ -67,6 +69,12 @@ Tensor topk_large_indices(
     const std::optional<Tensor>& valid_end_tensor = std::nullopt,
     // NoC the reader streams the input from DRAM on (the writer takes the other). nullopt = the arch's
     // preferred DRAM-read NoC. Pick the NoC a concurrently running program uses less.
-    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt);
+    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
+    // Per-row search windows: an [R, 2] UINT32 row-major DRAM tensor, R = the flattened row count, row r holding
+    // (start_r, length_r). Row r searches columns [start_r, start_r + length_r) only, clamped to the row, and its ids
+    // are absolute column ids. start_r must be a multiple of 8; length 0 gives k sentinels. Read on the device at
+    // each dispatch (trace-safe). Excludes valid_length, valid_length_tensor, valid_length_offset and
+    // valid_end_tensor.
+    const std::optional<Tensor>& row_range_tensor = std::nullopt);
 
 }  // namespace ttnn::experimental
