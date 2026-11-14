@@ -2,6 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+import statistics
+import time
+
 import pytest
 import numpy as np
 import torch
@@ -1020,6 +1024,71 @@ def test_topk_large_indices_row_range_rejects(device, expect_error, case, messag
         kwargs["valid_end_tensor"] = _make_valid_length_metadata(device, 1024)
     with expect_error(RuntimeError, message):
         ttnn.experimental.topk_large_indices(tt_input, k=k, **kwargs)
+
+
+# The engine's shapes (32 Sessions; § 8.2.3 of ttiom's architecture): top-512 of the scores at 4K and 16K a Session,
+# top-2,048 of layer 20's block maxima at the same contexts.
+ROW_RANGE_TIME_SHAPES = [(512, 131_104, 4_096), (512, 524_320, 16_384), (2048, 16_416, 512), (2048, 65_568, 2_048)]
+
+
+def _traced_call_us(device, run_op, calls: int = 20, timed_replays: int = 5) -> float:
+    """One trace of `calls` back-to-back calls, one warm replay, then the median of `timed_replays` replays / calls."""
+    run_op()
+    ttnn.synchronize_device(device)
+    trace_id = None
+    trace_capture_ended = False
+    try:
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        outputs = [run_op() for _ in range(calls)]
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+        trace_capture_ended = True
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(device)
+        times = []
+        for _ in range(timed_replays):
+            begin = time.perf_counter()
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(device)
+            times.append(time.perf_counter() - begin)
+        del outputs
+        return statistics.median(times) / calls * 1e6
+    finally:
+        if trace_id is not None:
+            try:
+                if not trace_capture_ended:
+                    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+            finally:
+                ttnn.release_trace(device, trace_id)
+
+
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="timing on a quiet machine; run locally")
+@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@pytest.mark.parametrize("k,n,length", ROW_RANGE_TIME_SHAPES, ids=lambda v: str(v))
+def test_topk_large_indices_row_range_time(device, k, n, length):
+    """Work follows the length: 32 rows searching L columns each at 32 distinct starts cost at most 1.10 times the
+    same input searched by valid_length_tensor = L."""
+    device.enable_program_cache()
+    num_rows = 32
+    generator = torch.Generator().manual_seed(n)
+    torch_input = torch.randn((num_rows, n), generator=generator).to(torch.bfloat16)
+    tt_input = _to_device(torch_input, device)
+    table = _make_row_ranges(device, [(row * length, length) for row in range(num_rows)])
+    metadata = _make_valid_length_metadata(device, length)
+
+    ranged_us = _traced_call_us(
+        device, lambda: ttnn.experimental.topk_large_indices(tt_input, k=k, row_range_tensor=table)
+    )
+    tensor_us = _traced_call_us(
+        device, lambda: ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length_tensor=metadata)
+    )
+    ratio = ranged_us / tensor_us
+    logger.info(
+        f"row_range time k={k} W={n} L={length}: ranged {ranged_us:.2f} us, valid_length_tensor {tensor_us:.2f} us, "
+        f"ratio {ratio:.3f}"
+    )
+    assert (
+        ratio <= 1.10
+    ), f"ranged call {ranged_us:.2f} us is {ratio:.3f} x the valid_length_tensor call {tensor_us:.2f} us"
 
 
 def test_topk_large_indices_metadata_rejects_l1(device, expect_error):
