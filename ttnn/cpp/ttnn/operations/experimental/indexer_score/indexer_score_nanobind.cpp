@@ -113,6 +113,14 @@ void bind_indexer_score(nb::module_& mod) {
                 elements (requires kv_len_tensor): column t of query row s is
                 written -inf when t >= row_kv_len[s] (a per-row causal length at any
                 position). Read on the device at each dispatch.
+            kv_start_tensor: optional 1-element uint32 ROW_MAJOR DRAM tensor
+                (requires kv_len_tensor), the trace-safe start: read on the
+                device at each dispatch. With S = floor32(value) and E the valid
+                prefix, only the columns [S, E) are scored, with the device time
+                proportional to E - S; S >= E scores nothing. Columns below S
+                stay unwritten, as those at or past E do; row_kv_len_tensor and
+                the causal mask keep their absolute column meaning, and every
+                scored column equals the call without kv_start_tensor.
 
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",
@@ -132,7 +140,8 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("block_cyclic_chunk_local") = std::nullopt,
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("kv_len_tensor") = nb::none(),
-        nb::arg("row_kv_len_tensor") = nb::none());
+        nb::arg("row_kv_len_tensor") = nb::none(),
+        nb::arg("kv_start_tensor") = nb::none());
 
     ttnn::bind_function<"indexer_score_msa", "ttnn.experimental.">(
         mod,
