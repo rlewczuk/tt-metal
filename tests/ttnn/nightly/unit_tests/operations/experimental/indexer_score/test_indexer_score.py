@@ -1032,6 +1032,52 @@ def test_indexer_score_kv_len_tensor_time(device, kv_len_tensor_large_inputs):
     assert short <= 0.20 * full, f"kv_len_tensor 8448 takes {short:.1f} us, over 20 % of {full:.1f} us"
 
 
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="perf test - run locally")
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 64 * 1024 * 1024}], indirect=True)
+def test_indexer_score_kv_start_tensor_time(device, kv_start_large_inputs):
+    """Work scales with E - S: at the sessions' decode shapes with kv_len = slot 17's region start + 11,628,
+    the start at that region takes at most 1.10 x kv_len = 11,628 without a start, and start 0 at most +5 %
+    over the same kv_len without kv_start_tensor. Each time is a trace of 20 back-to-back calls, one warm
+    replay, then the median of 5 timed replays / 20."""
+    call = _large_call(device, kv_start_large_inputs)
+    calls, timed = 20, 5
+    kv_len = KV_START_REGION + 11628
+
+    def time_us(**kw):
+        call(**kw).deallocate()  # compile outside the capture
+        ttnn.synchronize_device(device)
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        outs = [call(**kw) for _ in range(calls)]
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+        try:
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(device)
+            walls = []
+            for _ in range(timed):
+                start = time.perf_counter()
+                ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+                ttnn.synchronize_device(device)
+                walls.append(time.perf_counter() - start)
+        finally:
+            ttnn.release_trace(device, trace_id)
+        for out in outs:
+            out.deallocate()
+        return sorted(walls)[timed // 2] / calls * 1e6
+
+    kv = _u32([kv_len], device)
+    ranged = time_us(kv_len_tensor=kv, kv_start_tensor=_u32([KV_START_REGION], device))
+    from_zero = time_us(kv_len_tensor=kv, kv_start_tensor=_u32([0], device))
+    no_start = time_us(kv_len_tensor=kv)
+    short = time_us(kv_len_tensor=_u32([11628], device))
+    logger.info(
+        f"indexer_score kv_start_tensor time: [{KV_START_REGION}, {kv_len}) {ranged:.1f} us, [0, {kv_len}) "
+        f"{from_zero:.1f} us, no start {no_start:.1f} us, kv_len 11628 no start {short:.1f} us; "
+        f"ranged/short {ranged / short:.3f}, start 0/no start {from_zero / no_start:.3f}"
+    )
+    assert ranged <= 1.10 * short, f"start {KV_START_REGION}: {ranged:.1f} us, over 1.10 x {short:.1f} us"
+    assert from_zero <= 1.05 * no_start, f"start 0: {from_zero:.1f} us, over 1.05 x {no_start:.1f} us"
+
+
 @pytest.mark.parametrize("case_id, heads", GLX_CASES, ids=GLX_IDS)
 def test_indexer_score_determinism(device, case_id, heads):
     """Determinism on the deployments (sp_rank 7, bf16 q + bfp8 k). The op feeds a downstream top-k, so any
