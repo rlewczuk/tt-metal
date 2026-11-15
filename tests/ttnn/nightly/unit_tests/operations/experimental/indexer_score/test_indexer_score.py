@@ -699,7 +699,7 @@ def kv_len_tensor_large_inputs():
 
 
 def _large_call(device, inputs):
-    """indexer_score_dsa at the KV_T_LARGE shapes with bfp8 q/k, HiFi2 and bf16 DEST, the default program
+    """indexer_score_dsa at decode shapes (KV_T_LARGE, KV_START_LARGE) with bfp8 q/k, HiFi2 and bf16 DEST, the default program
     config (head_group_size 1) and chunk_start = T - 32 (decode)."""
     q, k, w = inputs
     q_dev = to_device(q, device, dtype=ttnn.bfloat8_b)
@@ -711,7 +711,7 @@ def _large_call(device, inputs):
 
     def call(**kw):
         return ttnn.experimental.indexer_score_dsa(
-            q_dev, k_dev, w_dev, chunk_start_idx=KV_T_LARGE["t"] - 32, compute_kernel_config=ckc, **kw
+            q_dev, k_dev, w_dev, chunk_start_idx=k.shape[2] - 32, compute_kernel_config=ckc, **kw
         )
 
     return call
@@ -825,6 +825,171 @@ def test_indexer_score_kv_len_tensor_rejects(device, expect_error):
         run(kv_len=256, kv_len_tensor=kv)
     with expect_error(RuntimeError, "row_kv_len_tensor requires kv_len_tensor"):
         run(row_kv_len_tensor=rows)
+
+
+# ---------------------------------------------------------------------------
+# Lower bound: kv_start_tensor (1 u32, requires kv_len_tensor) is read on the device at each dispatch. With
+# S = floor32(value) and E = min(ceil32(kv_len), T), only the columns [S, E) are scored, with work proportional
+# to E - S; the columns below S stay unwritten, as those at or past E do, and S >= E scores nothing. Every
+# scored column equals the call without kv_start_tensor bit for bit.
+# ---------------------------------------------------------------------------
+KV_START_LENS = [256, 300]  # at KV_T: a tile edge, inside a tile
+# A 32-row decode step over the sessions' shared TILE copy: 32 regions of 16,384 plus 32 zero rows.
+KV_START_LARGE = dict(heads=32, dim=128, sq=32, t=32 * 16384 + 32)
+KV_START_REGION = 17 * 16384  # the region start of slot 17
+KV_START_LARGE_LENS = [KV_START_REGION + 11628, 294912]  # inside a tile, a tile edge
+
+
+def _span(start, kv_len, t):
+    return start // 32 * 32, _prefix(kv_len, t)
+
+
+def _span_rows(sq, start, end):
+    """Per-row lengths below the span, at its start, inside it, at its end and past it."""
+    pattern = [0, max(start - 15, 0), start, start + 17, end - 1, end, end + 40, 64]
+    return [pattern[s % len(pattern)] for s in range(sq)]
+
+
+def _assert_span_equal(out, ref, start, kv_len):
+    """out's columns [S, E) equal ref's, the call without kv_start_tensor (same kv_len / row_kv_len tensors)."""
+    s, e = _span(start, kv_len, ref.shape[-1])
+    if s >= e:
+        return
+    got, exp = out[..., s:e], ref[..., s:e]
+    if not torch.equal(got, exp):
+        bad = (got != exp).nonzero()
+        raise AssertionError(
+            f"kv_start_tensor={start}, kv_len_tensor={kv_len}: {bad.shape[0]} values differ in [{s}, {e}), "
+            f"first {bad[:4].tolist()} (columns relative to {s})"
+        )
+
+
+@pytest.mark.parametrize("sq", [32, 64], ids=["sq32", "sq64_kmcast"])
+@pytest.mark.parametrize("head_group", [1, 0], ids=["stream", "resident"])
+def test_indexer_score_kv_start_tensor(device, sq, head_group):
+    """kv_start_tensor against the call without it, bitwise on [S, E): starts 0, 17 (floors to 0), one tile,
+    two tiles, three, inside the last bands, at kv_len (nothing scored) and past it; then one call with
+    row_kv_len rows below, inside and past the span."""
+    c = KV_T
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=head_group)
+    q, k, w = _kv_tensor_inputs(sq, seed=43)
+    q_dev, k_dev, w_dev = to_device(q, device), to_device(k, device), to_device(w, device)
+
+    def run(**kw):
+        return ttnn.to_torch(
+            ttnn.experimental.indexer_score_dsa(
+                q_dev, k_dev, w_dev, chunk_start_idx=c["t"] - 32, program_config=cfg, **kw
+            )
+        )
+
+    for kv_len in KV_START_LENS:
+        kv = _u32([kv_len], device)
+        ref = run(kv_len_tensor=kv)
+        for start in [0, 17, 32, 64, 96, 224, kv_len, kv_len + 64]:
+            _assert_span_equal(run(kv_len_tensor=kv, kv_start_tensor=_u32([start], device)), ref, start, kv_len)
+        start = 96
+        rows = _u32(_span_rows(sq, start, _prefix(kv_len, c["t"])), device)
+        ref = run(kv_len_tensor=kv, row_kv_len_tensor=rows)
+        out = run(kv_len_tensor=kv, row_kv_len_tensor=rows, kv_start_tensor=_u32([start], device))
+        _assert_span_equal(out, ref, start, kv_len)
+
+
+@pytest.fixture(scope="module")
+def kv_start_large_inputs():
+    c = KV_START_LARGE
+    return make_inputs(c["heads"], c["dim"], c["sq"], c["t"], seed=47)
+
+
+def test_indexer_score_kv_start_tensor_large(device, kv_start_large_inputs):
+    """The sessions' decode shapes (T = 524,320), bitwise on [S, E) at kv_len inside a tile and at a tile edge:
+    starts 0, one tile, inside (64,000), slot 17's region start, one not tile-aligned (floors to it), at
+    kv_len and past it; then one call with row_kv_len rows below, inside and past [region start, E)."""
+    c = KV_START_LARGE
+    call = _large_call(device, kv_start_large_inputs)
+    for kv_len in KV_START_LARGE_LENS:
+        kv = _u32([kv_len], device)
+        ref = ttnn.to_torch(call(kv_len_tensor=kv))
+        for start in [0, 32, 64000, KV_START_REGION, KV_START_REGION + 17, kv_len, kv_len + 64]:
+            out = ttnn.to_torch(call(kv_len_tensor=kv, kv_start_tensor=_u32([start], device)))
+            _assert_span_equal(out, ref, start, kv_len)
+        rows = _u32(_span_rows(c["sq"], KV_START_REGION, _prefix(kv_len, c["t"])), device)
+        ref = ttnn.to_torch(call(kv_len_tensor=kv, row_kv_len_tensor=rows))
+        out = call(kv_len_tensor=kv, row_kv_len_tensor=rows, kv_start_tensor=_u32([KV_START_REGION], device))
+        _assert_span_equal(ttnn.to_torch(out), ref, KV_START_REGION, kv_len)
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 4 * 1024 * 1024}], indirect=True)
+def test_indexer_score_kv_start_tensor_trace(device):
+    """One trace, replayed after host writes of new start and kv_len values: each replay equals the eager call
+    with the current values, the columns outside [S, E) keep a host-written sentinel (all of them when S >= E),
+    and the program cache does not grow when only the values change."""
+    c = KV_T
+    sq = 32
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=1)
+    q, k, w = _kv_tensor_inputs(sq, seed=53)
+    q_dev, k_dev, w_dev = to_device(q, device), to_device(k, device), to_device(w, device)
+    values = [(64, 300), (128, 480), (480, 256)]  # (start, kv_len): the captured values first
+
+    def run(kv, start=None):
+        kw = {} if start is None else {"kv_start_tensor": start}
+        return ttnn.experimental.indexer_score_dsa(
+            q_dev, k_dev, w_dev, chunk_start_idx=c["t"] - 32, program_config=cfg, kv_len_tensor=kv, **kw
+        )
+
+    refs = {kv_len: ttnn.to_torch(run(_u32([kv_len], device))) for _, kv_len in values}
+    start_dev, kv_dev = _u32([values[0][0]], device), _u32([values[0][1]], device)
+    run(kv_dev, start_dev)  # compile outside the capture
+    entries = device.num_program_cache_entries()
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    traced = run(kv_dev, start_dev)
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    try:
+        sentinel = 12345.0
+        cols = torch.arange(c["t"])
+        for start, kv_len in values:
+            ttnn.copy_host_to_device_tensor(_u32([start]), start_dev)
+            ttnn.copy_host_to_device_tensor(_u32([kv_len]), kv_dev)
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(torch.full((1, 1, sq, c["t"]), sentinel, dtype=torch.bfloat16)), traced
+            )
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            got = ttnn.to_torch(traced)
+            s, e = _span(start, kv_len, c["t"])
+            _assert_span_equal(got, refs[kv_len], start, kv_len)
+            eager = ttnn.to_torch(run(_u32([kv_len], device), _u32([start], device)))
+            assert torch.equal(got[..., s:e], eager[..., s:e]), f"replay != eager at start {start}, kv_len {kv_len}"
+            outside = (cols < s) | (cols >= e)
+            assert bool((got[..., outside] == sentinel).all()), f"columns outside [{s}, {e}) were written"
+    finally:
+        ttnn.release_trace(device, trace_id)
+    assert device.num_program_cache_entries() == entries, "a new kv_start_tensor value recompiled"
+
+
+def test_indexer_score_kv_start_tensor_rejects(device, expect_error):
+    """The tensor's container contract: 1 u32 element, ROW_MAJOR, DRAM, and kv_len_tensor present."""
+    c = KV_T
+    q, k, w = _kv_tensor_inputs(32)
+    q_dev, k_dev, w_dev = to_device(q, device), to_device(k, device), to_device(w, device)
+    kv = _u32([256], device)
+
+    def run(**kw):
+        return ttnn.experimental.indexer_score_dsa(q_dev, k_dev, w_dev, chunk_start_idx=c["t"] - 32, **kw)
+
+    bf16_row_major = ttnn.from_torch(
+        torch.ones(1, 1, 1, 1, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    u32_tile = ttnn.from_torch(
+        torch.ones(1, 1, 1, 1, dtype=torch.int64), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    for message, bad in [
+        ("kv_start_tensor must be UINT32", bf16_row_major),
+        ("kv_start_tensor must be ROW_MAJOR", u32_tile),
+        ("kv_start_tensor must hold exactly 1 element", _u32([0, 0], device)),
+    ]:
+        with expect_error(RuntimeError, f"indexer_score: {message}"):
+            run(kv_len_tensor=kv, kv_start_tensor=bad)
+    with expect_error(RuntimeError, "kv_start_tensor requires kv_len_tensor"):
+        run(kv_start_tensor=_u32([0], device))
 
 
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="perf test - run locally")
