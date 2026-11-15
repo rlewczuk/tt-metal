@@ -32,13 +32,20 @@ namespace ttnn::operations::experimental::indexer_score::program {
 namespace {
 // The reader's metadata words of the kv_len_tensor path, at meta_rt_base = reader::ChunkMetadata (slots
 // the classic path leaves unused): the tensor's address, then the causal values the reader forwards to the
-// mailboxes.
-void set_kv_len_tensor_args(uint32_t* reader_args, const Tensor& kv_len_tensor, const DeviceCausalGeometry& geom) {
+// mailboxes, then kv_start_tensor's address when present.
+void set_kv_len_tensor_args(
+    uint32_t* reader_args,
+    const Tensor& kv_len_tensor,
+    const std::optional<Tensor>& kv_start_tensor,
+    const DeviceCausalGeometry& geom) {
     uint32_t* meta = reader_args + indexer_common::reader::ChunkMetadata;
     meta[0] = kv_len_tensor.buffer()->address();
     meta[1] = geom.chunk_start_tiles;
     meta[2] = geom.straddle_q_tile;
     meta[3] = geom.straddle_jump_tiles;
+    if (kv_start_tensor.has_value()) {
+        meta[4] = kv_start_tensor->buffer()->address();
+    }
 }
 }  // namespace
 
@@ -274,6 +281,12 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     if (has_kv_len_tensor) {
         defines["INDEXER_SCORE_STRIDED_BANDS"] = "1";
     }
+    // kv_start_tensor: all three kernels start the band grid at the start's tile (the reader reads it with the
+    // length and hands it on through the mailboxes). Without it the programs compile as before.
+    const bool has_kv_start = tensors.has_kv_start_metadata();
+    if (has_kv_start) {
+        defines["INDEXER_SCORE_KV_START"] = "1";
+    }
     std::map<std::string, std::string> writer_defines = defines;
     if (has_row_kv_len) {
         writer_defines["INDEXER_SCORE_ROW_KV_LEN"] = "1";
@@ -353,6 +366,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // This path rejects metadata mode, so 0 is inert -- but the WIDTH must match the reader.
     reader_ct.push_back(0u);
     tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    if (has_kv_start) {  // read only under INDEXER_SCORE_KV_START
+        tt::tt_metal::TensorAccessorArgs(*tensors.kv_start_tensor->buffer()).append_to(reader_ct);
+    }
 
     std::vector<uint32_t> writer_ct = common_ct;
     writer_ct.push_back(0u);                             // fused_ring off
@@ -430,7 +446,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         q.buffer()->address(), k.buffer()->address(), w.buffer()->address(), 0u, k_batch_page_offset, kv_len_tiles};
     std::copy(reader_prefix.begin(), reader_prefix.end(), reader_values.begin());
     if (has_kv_len_tensor) {
-        set_kv_len_tensor_args(reader_values.data(), *tensors.kv_len_tensor, geom);
+        set_kv_len_tensor_args(reader_values.data(), *tensors.kv_len_tensor, tensors.kv_start_tensor, geom);
     }
     append_multicast_axes(reader_values, phys);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
@@ -513,7 +529,7 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
         writer_args[indexer_common::writer::Output] = out_address;
         std::copy(causal_values.begin(), causal_values.end(), writer_args.data() + indexer_common::writer::KvLength);
         if (tensors.has_kv_len_metadata()) {
-            set_kv_len_tensor_args(reader_args.data(), *tensors.kv_len_tensor, geom);
+            set_kv_len_tensor_args(reader_args.data(), *tensors.kv_len_tensor, tensors.kv_start_tensor, geom);
         }
         if (tensors.has_row_kv_len_metadata()) {
             writer_args[indexer_common::writer::Count] = tensors.row_kv_len_tensor->buffer()->address();

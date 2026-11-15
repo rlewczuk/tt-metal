@@ -114,7 +114,10 @@ ttnn::Tensor indexer_score_dsa(
     // work proportional to it. Excludes kv_len; single-device contiguous K only.
     const std::optional<ttnn::Tensor>& kv_len_tensor = std::nullopt,
     // Sq uint32 per-row lengths: column t of row s is -inf when t >= row_kv_len[s]. Requires kv_len_tensor.
-    const std::optional<ttnn::Tensor>& row_kv_len_tensor = std::nullopt);
+    const std::optional<ttnn::Tensor>& row_kv_len_tensor = std::nullopt,
+    // Trace-safe start, read on-device: 1-element uint32; only columns [floor32(value), prefix) are scored, with
+    // work proportional to that span, and the columns below stay unwritten. Requires kv_len_tensor.
+    const std::optional<ttnn::Tensor>& kv_start_tensor = std::nullopt);
 
 // MiniMax-M3 MSA (ttnn.experimental.indexer_score_msa):
 //   score[b, g, s, t] = sum_{h in group g} (q[b,h,s,:] . k[b,t,:]) * scale

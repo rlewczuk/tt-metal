@@ -170,6 +170,10 @@ struct tensor_args_t {
     // t >= row_kv_len[s].
     std::optional<Tensor> row_kv_len_tensor{std::nullopt};
     bool has_row_kv_len_metadata() const { return row_kv_len_tensor.has_value(); }
+    // 1-element uint32 lower bound (requires kv_len_tensor), read on-device at each dispatch: only the columns
+    // [floor32(value), valid prefix) are scored, with work proportional to that span; columns below stay unwritten.
+    std::optional<Tensor> kv_start_tensor{std::nullopt};
+    bool has_kv_start_metadata() const { return kv_start_tensor.has_value(); }
 };
 
 using tensor_return_value_t = Tensor;
