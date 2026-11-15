@@ -503,6 +503,7 @@ void kernel_main() {
     // Both 0 on every non-boundary device and in the chunk-aligned case, leaving the diagonal linear.
     uint32_t straddle_q_tile = get_common_arg_val<uint32_t>(indexer_common::compute::StraddleQ);
     uint32_t straddle_jump_tiles = get_common_arg_val<uint32_t>(indexer_common::compute::StraddleJump);
+    uint32_t kv_start_tiles = 0;  // first scored k-tile: kv_start_tensor's, else 0
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_qk);
 
@@ -514,6 +515,9 @@ void kernel_main() {
         chunk_start_tiles = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_chunk_start_tiles_word);
         straddle_q_tile = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_straddle_q_tile_word);
         straddle_jump_tiles = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_straddle_jump_tiles_word);
+#ifdef INDEXER_SCORE_KV_START
+        kv_start_tiles = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_kv_start_tiles_word);
+#endif
         cb_derived.pop_front(1);
     }
     if (num_groups == 0 || num_bands == 0) {
@@ -533,6 +537,9 @@ void kernel_main() {
 
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(kv_len_tiles);
+#ifdef INDEXER_SCORE_KV_START
+    span.set_k_start_tiles(kv_start_tiles);
+#endif
     ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp> shard_span;
     shard_span.set_valid_k_len_tiles(kv_len_tiles);
 
@@ -545,7 +552,8 @@ void kernel_main() {
     // (no k/compute/output). Resident never pads. The strided deal runs the same runtime count on every core.
     const uint32_t band_iters =
         indexer_schedule::strided_bands
-            ? indexer_schedule::strided_band_iters(kv_len_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
+            ? indexer_schedule::strided_band_iters(
+                  kv_len_tiles - kv_start_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
             : (stream_heads ? max_bands : num_bands);
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
         auto ring_schedule = indexer_ring_schedule::

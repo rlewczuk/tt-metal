@@ -133,6 +133,11 @@ constexpr auto slot_meta_args = TensorAccessorArgs<slot_ct_base + 4>();
 constexpr uint32_t vend_ct_base = slot_meta_args.next_compile_time_args_offset();
 constexpr uint32_t vend_rt_base = get_compile_time_arg_val(vend_ct_base);
 constexpr auto vend_args = TensorAccessorArgs<vend_ct_base + 1>();
+#ifdef INDEXER_SCORE_KV_START
+// The classic path's kv_start_tensor: its accessor follows the real-token-end block, its address is the common
+// arg at meta_rt_base + 4.
+constexpr auto kv_start_args = TensorAccessorArgs<vend_args.next_compile_time_args_offset()>();
+#endif
 
 // Thin alias over the shared block-cyclic invP map (tt::block_cyclic, block_cyclic_remap.hpp): identity for
 // contiguous K, invP for the per-SP-shard block-cyclic layout. One name shared between the non-fused reader and
@@ -633,6 +638,9 @@ inline void publish_metadata_bounds(
     mailbox->chunk_start_tiles = bounds.chunk_start_tiles;
     mailbox->straddle_q_tile = bounds.straddle_q_tile;
     mailbox->straddle_jump_tiles = bounds.straddle_jump_tiles;
+#ifdef INDEXER_SCORE_KV_START
+    mailbox->kv_start_tiles = bounds.kv_start_tiles;
+#endif
     clobber_all_memory();
     cb_derived.push_back(1);
 
@@ -644,6 +652,9 @@ inline void publish_metadata_bounds(
     wmailbox->chunk_start_tiles = bounds.chunk_start_tiles;
     wmailbox->straddle_q_tile = bounds.straddle_q_tile;
     wmailbox->straddle_jump_tiles = bounds.straddle_jump_tiles;
+#ifdef INDEXER_SCORE_KV_START
+    wmailbox->kv_start_tiles = bounds.kv_start_tiles;
+#endif
     clobber_all_memory();
     cb_wmeta.push_back(1);
 }
@@ -719,6 +730,7 @@ void kernel_main() {
         indexer_common::reader::BatchOffset);  // indexed-cache page offset; 0 when not indexed
     uint32_t kv_len_tiles =
         get_common_arg_val<uint32_t>(indexer_common::reader::KvLength);  // valid KV length in tiles (full when unset)
+    uint32_t kv_start_tiles = 0;  // first scored k-tile: kv_start_tensor's, else 0
 
     const auto q_acc = TensorAccessor(q_args, q_addr, q_tile_bytes);
     const auto k_acc = TensorAccessor(k_args, k_addr, k_tile_bytes);
@@ -743,11 +755,15 @@ void kernel_main() {
 
         WorkUnitSpan span;
         span.set_valid_k_len_tiles(kv_len_tiles);
+#ifdef INDEXER_SCORE_KV_START
+        span.set_k_start_tiles(kv_start_tiles);
+#endif
         ShardMajorWorkUnitSpan<block_cyclic, bc_chunk_local, bc_sp, fused_physical_sp> shard_span;
         shard_span.set_valid_k_len_tiles(kv_len_tiles);
         const uint32_t band_iters =
             indexer_schedule::strided_bands
-                ? indexer_schedule::strided_band_iters(kv_len_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
+                ? indexer_schedule::strided_band_iters(
+                      kv_len_tiles - kv_start_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
                 : (stream_heads ? max_bands : num_bands);
         for (uint32_t phase = 0; phase < num_groups; ++phase) {
             auto ring_schedule = indexer_ring_schedule::for_lane<
@@ -918,6 +934,7 @@ void kernel_main() {
                 .chunk_start_tiles = geom.chunk_start_tiles,
                 .straddle_q_tile = geom.straddle_q_tile,
                 .straddle_jump_tiles = geom.straddle_jump_tiles,
+                .kv_start_tiles = 0,
             });
     }
 
@@ -929,10 +946,38 @@ void kernel_main() {
         CircularBuffer cb_derived(cb_meta_derived);
         cb_derived.reserve_back(1);
         const uint32_t derived_l1 = cb_derived.get_write_ptr();
+#ifdef INDEXER_SCORE_KV_START
+        // kv_start_tensor: both reads in flight behind one barrier. The start lands at the writer mailbox's page
+        // base (a CB page base, as the length's landing slot), which publish_metadata_bounds overwrites below.
+        CircularBuffer cb_wmeta(cb_meta_writer);
+        cb_wmeta.reserve_back(1);
+        const uint32_t start_l1 = cb_wmeta.get_write_ptr();
+        noc.async_read(
+            TensorAccessor(meta_args, get_common_arg_val<uint32_t>(meta_rt_base + 0)),
+            CoreLocalMem<uint8_t>(derived_l1),
+            sizeof(uint32_t),
+            {.page_id = 0},
+            {});
+        noc.async_read(
+            TensorAccessor(kv_start_args, get_common_arg_val<uint32_t>(meta_rt_base + 4)),
+            CoreLocalMem<uint8_t>(start_l1),
+            sizeof(uint32_t),
+            {.page_id = 0},
+            {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();  // both landing slots are reread every dispatch
+        const uint32_t kv_len = CoreLocalMem<volatile uint32_t>(derived_l1)[0];
+        const uint32_t kv_start = CoreLocalMem<volatile uint32_t>(start_l1)[0];
+#else
         const uint32_t kv_len = trace_metadata::read_metadata_scalar_u32(
             noc, meta_args, get_common_arg_val<uint32_t>(meta_rt_base + 0), derived_l1);
+#endif
         const uint32_t tiles = kv_len / 32 + (kv_len % 32 != 0 ? 1 : 0);
         kv_len_tiles = tiles < k_len_tiles ? tiles : k_len_tiles;
+#ifdef INDEXER_SCORE_KV_START
+        // S = floor32(start); clamped to the prefix, so S >= E leaves one empty band per core.
+        kv_start_tiles = kv_start / 32 < kv_len_tiles ? kv_start / 32 : kv_len_tiles;
+#endif
         publish_metadata_bounds(
             cb_derived,
             derived_l1,
@@ -941,6 +986,7 @@ void kernel_main() {
                 .chunk_start_tiles = get_common_arg_val<uint32_t>(meta_rt_base + 1),
                 .straddle_q_tile = get_common_arg_val<uint32_t>(meta_rt_base + 2),
                 .straddle_jump_tiles = get_common_arg_val<uint32_t>(meta_rt_base + 3),
+                .kv_start_tiles = kv_start_tiles,
             });
     }
 

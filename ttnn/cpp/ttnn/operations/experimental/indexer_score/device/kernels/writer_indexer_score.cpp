@@ -265,6 +265,7 @@ void kernel_main() {
     uint32_t chunk_start_tiles = get_common_arg_val<uint32_t>(indexer_common::writer::ChunkStart);
     uint32_t straddle_q_tiles = get_common_arg_val<uint32_t>(indexer_common::writer::StraddleQ);
     uint32_t straddle_jump_tiles_rt = get_common_arg_val<uint32_t>(indexer_common::writer::StraddleJump);
+    uint32_t kv_start_tiles = 0;  // first scored k-tile: kv_start_tensor's, else 0
     if constexpr (chunk_start_from_metadata) {
         // Take the reader's derivation, do not re-derive: kv_len_tiles decides how many output columns this
         // kernel drains, and compute produced its strips against the reader's value. One derivation, two
@@ -285,6 +286,9 @@ void kernel_main() {
         chunk_start_tiles = bounds->chunk_start_tiles;
         straddle_q_tiles = bounds->straddle_q_tile;
         straddle_jump_tiles_rt = bounds->straddle_jump_tiles;
+#ifdef INDEXER_SCORE_KV_START
+        kv_start_tiles = bounds->kv_start_tiles;
+#endif
         wmeta.pop_front(1);
     }
     const uint32_t chunk_start_keys = chunk_start_tiles * tt::constants::TILE_WIDTH;
@@ -318,12 +322,16 @@ void kernel_main() {
 
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(kv_len_tiles);
+#ifdef INDEXER_SCORE_KV_START
+    span.set_k_start_tiles(kv_start_tiles);
+#endif
     ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp> shard_span;
     shard_span.set_valid_k_len_tiles(kv_len_tiles);
 
     const uint32_t band_iters =
         indexer_schedule::strided_bands
-            ? indexer_schedule::strided_band_iters(kv_len_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
+            ? indexer_schedule::strided_band_iters(
+                  kv_len_tiles - kv_start_tiles, k_tiles_per_unit, schedule_blocks * schedule_cols)
             : num_bands;
     for (uint32_t phase = 0; phase < num_groups; ++phase) {
         auto ring_schedule = indexer_ring_schedule::

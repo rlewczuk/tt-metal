@@ -108,7 +108,15 @@ struct WorkUnitSpan {
     void set_valid_k_len_tiles(uint32_t tiles) { valid_k_len_tiles = tiles; }
 
     uint32_t q_tile_start() const { return group * q_tiles_per_unit; }  // first q-tile-row of this cell
-    uint32_t k_tile_start() const { return band * k_tiles_per_unit; }   // first k-tile of this cell
+#ifdef INDEXER_SCORE_KV_START
+    // kv_start_tensor: the band grid starts at the start column's tile, so band b covers absolute k-tiles
+    // from k_start_tiles + b*KC. Each output tile depends only on its own k tile, so the bits are unchanged.
+    uint32_t k_start_tiles = 0;
+    void set_k_start_tiles(uint32_t tiles) { k_start_tiles = tiles; }
+    uint32_t k_tile_start() const { return k_start_tiles + band * k_tiles_per_unit; }  // first k-tile of this cell
+#else
+    uint32_t k_tile_start() const { return band * k_tiles_per_unit; }  // first k-tile of this cell
+#endif
     uint32_t k_tiles() const {  // valid k-tiles in this cell: < full on the edge, 0 entirely past kv_len
         const uint32_t start = k_tile_start();
         const uint32_t left = valid_k_len_tiles > start ? valid_k_len_tiles - start : 0;

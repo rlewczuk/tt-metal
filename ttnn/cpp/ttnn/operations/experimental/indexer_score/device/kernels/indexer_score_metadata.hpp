@@ -12,6 +12,7 @@ struct IndexerScoreMetadataBounds {
     uint32_t chunk_start_tiles;
     uint32_t straddle_q_tile;
     uint32_t straddle_jump_tiles;
+    uint32_t kv_start_tiles;  // the classic path's floor32(kv_start_tensor) / 32 (0 elsewhere, never read)
 };
 
 inline constexpr uint32_t indexer_score_kv_len_tiles_word =
@@ -22,5 +23,7 @@ inline constexpr uint32_t indexer_score_straddle_q_tile_word =
     offsetof(IndexerScoreMetadataBounds, straddle_q_tile) / sizeof(uint32_t);
 inline constexpr uint32_t indexer_score_straddle_jump_tiles_word =
     offsetof(IndexerScoreMetadataBounds, straddle_jump_tiles) / sizeof(uint32_t);
+inline constexpr uint32_t indexer_score_kv_start_tiles_word =
+    offsetof(IndexerScoreMetadataBounds, kv_start_tiles) / sizeof(uint32_t);
 
-static_assert(sizeof(IndexerScoreMetadataBounds) == 4 * sizeof(uint32_t));
+static_assert(sizeof(IndexerScoreMetadataBounds) == 5 * sizeof(uint32_t));
